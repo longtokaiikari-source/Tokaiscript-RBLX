@@ -1,0 +1,2463 @@
+local Library = loadstring(game:HttpGet('https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/refs/heads/main/Source.luau'))()
+do
+    local okCfg, errCfg = pcall(function()
+        loadstring(game:HttpGet('https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/refs/heads/main/addons/Config.luau'))()(Library)
+    end)
+    if not okCfg then warn('[Tokai] failed to load addons/Config.luau: ' .. tostring(errCfg)) end
+    local okEsp, errEsp = pcall(function()
+        Library.ESP = loadstring(game:HttpGet('https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/refs/heads/main/ESP.luau'))()(Library)
+    end)
+    if not okEsp then warn('[Tokai] failed to load ESP.luau: ' .. tostring(errEsp)) end
+end
+
+local Players         = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService      = game:GetService("RunService")
+local Lighting        = game:GetService("Lighting")
+local Workspace       = game:GetService("Workspace")
+local lp              = Players.LocalPlayer
+local camera          = workspace.CurrentCamera
+local isMobile        = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+
+local originalFogEnd    = Lighting.FogEnd
+local BULWARK_NAME = "infected_bulwark"   -- NPC bulwark (từ reignfall.txt)
+local originalBrightness = Lighting.Brightness
+
+-- ─── CONFIG ───────────────────────────────────────────────────────────────────
+
+local Config = {
+    -- Combat
+    raycasting        = false,
+    autoHit           = false,
+    noRecoil          = false,
+    noSpread          = false,
+    -- Hitbox
+    hitboxExpander    = false,
+    hitboxSize        = 6,
+    -- Pickup ESP
+    objectiveESP      = false,
+    ammoESP           = false,
+    armorESP          = false,
+    medkitESP         = false,
+    gearESP           = false,
+    throwableESP      = false,
+    collectibleESP    = false,
+    moneyESP          = false,
+    -- Entity ESP filters
+    zombieESP         = false,
+    zombieBox         = true,
+    zombieHealth      = true,
+    zombieName        = true,
+    zombieDistance    = true,
+    playerESP         = false,
+    playerBox         = true,
+    playerHealth      = true,
+    playerName        = true,
+    playerDistance    = true,
+    -- ESP style (y chang BRM5)
+    UseBoxESP         = true,
+    UseHighlight      = false,
+    UseTracers        = false,
+    ShowNames         = true,
+    ShowDistance      = true,
+    ShowHealth        = true,
+    BoxStyle          = "Full",
+    HealthBarSide     = "Left",
+    UseHealthGradient = true,
+    BoxColor          = nil,
+    HealthBarColor    = Color3.new(0,1,0),
+    ZombieColor       = Color3.fromRGB(255, 60, 60),
+    PlayerColor       = Color3.fromRGB(0, 200, 255),
+    MaxDistance       = 3570,
+    -- Utility
+    infiniteAmmo      = false,
+    customAmmoCount   = 300,
+    infiniteStamina   = false,
+    autoReload        = false,
+    autoReloadInterval = 2,
+    speedHack         = false,
+    speedHackValue    = 24,
+    -- World
+    nofog             = false,
+    fullbright        = false,
+    -- RPM
+    rpmEnabled        = false,
+    rpmMultiplier     = 1,
+    rpmPerGun         = {},
+    pumpSpeedOn       = false,
+    pumpSpeed         = 1,
+    reloadSpeedOn     = false,
+    reloadSpeed       = 1,
+    meleeSpeedOn      = false,
+    meleeSpeed        = 1,
+    adsOn             = false,
+    adsSpeed          = 1,
+    pierceOn          = false,
+    pierceCount       = 3,
+    noSpreadOn        = false,
+    noVisualRecoilOn  = false,
+    autoHitRange      = 1000,
+    -- Aimbot
+    aimbotEnabled     = false,
+    aimbotSmoothing   = 0.18,
+    aimbotFOV         = 120,
+    aimbotShowFOV     = true,
+    aimbotWallCheck   = true,
+    aimbotPart        = "Head",   -- bộ phận aimbot nhắm vào
+    silentAimPart     = "Head",   -- bộ phận silent aim nhắm vào
+    -- ── extra features (gộp) ──
+    aimHotkey         = true,
+    aimKey            = Enum.KeyCode.E,
+    aimMaxDistance    = 200,
+    bulwarkOnly       = false,
+    antiAFK           = false,
+    antiKick          = false,
+    noClip            = false,
+    hipHeightOn       = false,
+    hipHeight         = 2,
+    avoidZombies      = false,
+    avoidDistance     = 30,
+    fpsCapOn          = false,
+    fpsCap            = 60,
+    fpsBooster        = false,
+    containerESP      = false,
+    autoRespawn       = false,
+    autoAbility       = false,
+    hitPrimary        = true,
+    hitSecondary      = true,
+    hitMelee          = true,
+    hitBosses         = false,
+    hitBulwark        = false,
+    headForce         = false,
+    bringZombies      = false,
+    bringDistance     = -15,
+    churchFarm        = false,
+    skyZone           = false,
+    fpsBoosterV2      = false,
+    runAndGun         = false,
+    sprintAnywhere    = false,
+    jumpOn            = false,
+    jumpPower         = 30,
+    interactEspOn     = false,
+    -- Silent Aim dùng chung FOV với aimbot
+}
+
+-- ─── STATE ────────────────────────────────────────────────────────────────────
+
+local target              = {enabled = true, position = nil}
+local highlightObjects    = {}
+local expandedHitboxes    = {}
+local trackedNPCs         = {}
+local trackedPickups      = {}
+local originalAmmoValues  = {}
+local originalStaminaValue = nil
+local originalWalkSpeed   = nil
+
+-- ─── NO RECOIL ────────────────────────────────────────────────────────────────
+
+local ZERO_CFRAME = CFrame.new()
+local recoilHook
+
+local function installRecoilHook()
+    if recoilHook then return end
+    recoilHook = hookmetamethod(game, "__newindex", newcclosure(function(self, key, value)
+        if Config.noRecoil then
+            if key == "Value" and typeof(value) == "CFrame" and self:IsA("CFrameValue")
+            and (self.Name == "camera_recoil" or self.Name == "visual_recoil") then
+                return recoilHook(self, key, ZERO_CFRAME)
+            end
+            if key == "NearIntensity" and self:IsA("BlurEffect") and self.Name == "VisualRecoilBlur" then
+                return recoilHook(self, key, 0)
+            end
+        end
+        return recoilHook(self, key, value)
+    end))
+end
+installRecoilHook()
+
+-- ─── GUN MODS (RPM, melee speed, ADS, pierce, spread, visual recoil) ──────────
+-- Chuỗi: FetchWeaponInfo (mỗi lần equip) → CreateFullGunset → gunset.weapon_stats → viewmodel đọc.
+-- Hook CreateFullGunset một lần lúc load; từng flag trong Config quyết định có đổi hay không.
+-- Đổi xong phải equip lại súng/melee mới có hiệu lực.
+local GunMods = {}
+do
+    local RPM_MIN, RPM_MAX = 10, 2000   -- ClampValues.firerate của game
+
+    local function clampRpm(v)
+        return math.clamp(v, RPM_MIN, RPM_MAX)
+    end
+
+    local function getWeaponNames()
+        local names = {}
+        local ok, list = pcall(function()
+            return game:GetService("ReplicatedStorage").Assets.Weapons.List:GetChildren()
+        end)
+        if ok and list then
+            for _, inst in ipairs(list) do table.insert(names, inst.Name) end
+        end
+        table.sort(names)
+        return names
+    end
+
+    local function applyGunMods(gunset)
+        local ws = gunset and gunset.weapon_stats
+        if not ws then return end
+        local isMelee = ws.is_melee == true
+
+        -- RPM súng (firerate) và nhịp đánh melee (firerate + heavy_melee_firerate)
+        local base = tonumber(ws.firerate)
+        if base and base > 0 then
+            local newRate = nil
+            if isMelee then
+                if Config.meleeSpeedOn then
+                    newRate = base * Config.meleeSpeed
+                    local heavy = tonumber(ws.heavy_melee_firerate)
+                    if heavy then ws.heavy_melee_firerate = clampRpm(heavy * Config.meleeSpeed) end
+                end
+            elseif Config.rpmEnabled then
+                newRate = Config.rpmPerGun[ws.weapon_name]
+                if not newRate and Config.rpmMultiplier ~= 1 then
+                    newRate = base * Config.rpmMultiplier
+                end
+            end
+            if newRate then
+                newRate = clampRpm(newRate)
+                local ratio = newRate / base
+                ws.firerate = newRate
+                local burst = tonumber(ws.firerate_burst)
+                if ws.firemode == "burst" and burst then
+                    ws.firerate_burst = clampRpm(burst * ratio)
+                end
+            end
+        end
+
+        if Config.adsOn then
+            local ads = tonumber(ws.aim_speed_multiplier)
+            if ads then ws.aim_speed_multiplier = ads * Config.adsSpeed end
+        end
+
+        -- pierce: client raycast (súng và melee) đọc max_piercings để đi xuyên nhiều target
+        if Config.pierceOn then
+            ws.max_piercings = Config.pierceCount
+        end
+
+        if not isMelee then
+            if Config.noSpreadOn then
+                ws.spread = 0
+                ws.spread_base = 0
+                ws.spread_aiming_multiplier = 0
+            end
+            if Config.noVisualRecoilOn then
+                ws.visual_recoil_multiplier = 0
+            end
+        end
+    end
+
+    local gunHooked = false
+    local function installGunHook()
+        if gunHooked then return true end
+        if not hookfunction then return false end
+        local ok, createFn = pcall(function()
+            return require(game:GetService("ReplicatedStorage").Functions.WeaponFramework.Gunsets.CreateFullGunset)
+        end)
+        if not ok or type(createFn) ~= "function" then return false end
+        local wrap = newcclosure or function(f) return f end
+        local okHook = pcall(function()
+            local oldCreate
+            oldCreate = hookfunction(createFn, wrap(function(...)
+                local gunset, clamped = oldCreate(...)
+                pcall(applyGunMods, gunset)
+                return gunset, clamped
+            end))
+        end)
+        gunHooked = okHook and true or false
+        return gunHooked
+    end
+
+    -- CharacterStats: pump_speed_multiplier, reloading_speed_multiplier, infinite_bullets
+    local pumpSet, reloadSet, infSet = false, false, false
+    local function applyCharStats()
+        local char  = lp.Character
+        local stats = char and char:FindFirstChild("CharacterStats")
+        if not stats then return end
+
+        local pump = stats:FindFirstChild("pump_speed_multiplier")
+        if pump and pump:IsA("NumberValue") then
+            if Config.pumpSpeedOn then
+                pump.Value = Config.pumpSpeed; pumpSet = true
+            elseif pumpSet then
+                pump.Value = 1; pumpSet = false
+            end
+        end
+
+        local rel = stats:FindFirstChild("reloading_speed_multiplier")
+        if rel and rel:IsA("NumberValue") then
+            if Config.reloadSpeedOn then
+                rel.Value = Config.reloadSpeed; reloadSet = true
+            elseif reloadSet then
+                rel.Value = 1; reloadSet = false
+            end
+        end
+
+        local inf = stats:FindFirstChild("infinite_bullets")
+        if inf and inf:IsA("BoolValue") then
+            if Config.infiniteAmmo then
+                inf.Value = true; infSet = true
+            elseif infSet then
+                inf.Value = false; infSet = false
+            end
+        end
+    end
+
+    task.spawn(function()
+        while task.wait(0.25) do
+            pcall(applyCharStats)
+        end
+    end)
+
+    task.spawn(function()
+        if not hookfunction then
+            warn("[Tokai] executor has no hookfunction, gun mods are disabled")
+            return
+        end
+        for _ = 1, 40 do
+            if installGunHook() then return end
+            task.wait(0.5)
+        end
+        warn("[Tokai] could not hook CreateFullGunset")
+    end)
+
+    GunMods.getWeaponNames = getWeaponNames
+    GunMods.applyCharStats = applyCharStats
+end
+
+-- Highlight: mỗi object là một object của Library.ESP (ESPType Highlight). Màu chỉnh ở tab ESP.
+local function AddHighlight(obj, color, transparency)
+    if not obj or not obj.Parent or highlightObjects[obj] or not Library.ESP then return end
+    local ok, esp = pcall(function()
+        return Library.ESP:Add({
+            Model = obj,
+            Name = obj.Name,
+            ESPType = "Highlight",
+            Color = color,
+            MaxDistance = 3000,
+            OnDestroyFunc = function() highlightObjects[obj] = nil end,
+        })
+    end)
+    if ok and esp then highlightObjects[obj] = esp end
+end
+
+local function RemoveHighlight(obj)
+    local esp = highlightObjects[obj]
+    highlightObjects[obj] = nil
+    if esp and not esp.Deleted then pcall(function() esp:Destroy() end) end
+end
+
+-- ─── HITBOX EXPANDER ──────────────────────────────────────────────────────────
+
+local function restoreHitbox(part)
+    local orig = expandedHitboxes[part]
+    if orig and part and part.Parent then
+        pcall(function() part.Size = orig.size; part.Transparency = orig.transparency end)
+    end
+    expandedHitboxes[part] = nil
+end
+
+local function expandHitbox(part)
+    if not part or not part:IsA("BasePart") or part.Name ~= "Head" then return end
+    if not Config.hitboxExpander then return end
+    local model = part.Parent
+    if not model or not model:FindFirstChild("Humanoid") then return end
+    if Players:GetPlayerFromCharacter(model) ~= nil then return end
+    pcall(function()
+        if not expandedHitboxes[part] then
+            expandedHitboxes[part] = {size = part.Size, transparency = part.Transparency}
+        end
+        part.Size = Vector3.new(Config.hitboxSize, Config.hitboxSize, Config.hitboxSize)
+        part.CanCollide = false; part.Transparency = 0.7
+    end)
+end
+
+local function cleanupNPC(npcModel)
+    local tracked = trackedNPCs[npcModel]
+    if not tracked then return end
+    for _, conn in ipairs(tracked.connections) do pcall(function() conn:Disconnect() end) end
+    for _, part in ipairs(tracked.parts) do restoreHitbox(part) end
+    trackedNPCs[npcModel] = nil
+end
+
+local function trackNPC(npcModel)
+    if trackedNPCs[npcModel] then return end
+    local humanoid = npcModel:FindFirstChild("Humanoid")
+    if not humanoid then return end
+    local connections, parts = {}, {}
+    local head = npcModel:FindFirstChild("Head")
+    if head then expandHitbox(head); table.insert(parts, head) end
+    local c1 = npcModel.DescendantAdded:Connect(function(desc)
+        if desc:IsA("BasePart") and desc.Name == "Head" then
+            task.wait(0.05); expandHitbox(desc); table.insert(parts, desc)
+        end
+    end)
+    local c2 = humanoid.Died:Connect(function()
+        task.wait(0.1); cleanupNPC(npcModel)
+    end)
+    local c3 = npcModel.AncestryChanged:Connect(function(_, parent)
+        if not parent then cleanupNPC(npcModel) end
+    end)
+    table.insert(connections, c1); table.insert(connections, c2); table.insert(connections, c3)
+    trackedNPCs[npcModel] = {connections = connections, parts = parts}
+end
+
+local function untrackAllNPCs()
+    for npc in pairs(trackedNPCs) do cleanupNPC(npc) end
+    trackedNPCs = {}; expandedHitboxes = {}
+end
+
+-- ─── ENEMY CONTAINER ──────────────────────────────────────────────────────────
+
+local function getEnemyContainer()
+    return workspace.Game
+        and workspace.Game.Current
+        and workspace.Game.Current.Spawned
+        and workspace.Game.Current.Spawned.NPCs
+        and workspace.Game.Current.Spawned.NPCs:FindFirstChild("enemies")
+end
+
+local function initHitboxExpander()
+    local container = getEnemyContainer()
+    if not container then return end
+    for _, npc in ipairs(container:GetChildren()) do
+        if npc:IsA("Model") then trackNPC(npc) end
+    end
+    container.ChildAdded:Connect(function(child)
+        if Config.hitboxExpander and child:IsA("Model") then
+            task.wait(0.1); trackNPC(child)
+        end
+    end)
+end
+
+task.spawn(function()
+    while true do
+        local container = getEnemyContainer()
+        if container then
+            initHitboxExpander()
+            container.AncestryChanged:Wait()
+            untrackAllNPCs()
+        end
+        task.wait(1)
+    end
+end)
+
+-- ─── PICKUP ESP ───────────────────────────────────────────────────────────────
+
+local PICKUP_CONFIG = {
+    mission_              = {key="objectiveESP", color=Color3.fromRGB(0,255,0),   prefix=true},
+    scenery_phone_ringing = {key="objectiveESP", color=Color3.fromRGB(255,255,255)},
+    pickup_ammo           = {key="ammoESP",      color=Color3.fromRGB(255,255,0)},
+    pickup_armor          = {key="armorESP",     color=Color3.fromRGB(0,0,255)},
+    pickup_medkit         = {key="medkitESP",    color=Color3.fromRGB(255,0,0)},
+    pickup_gear           = {key="gearESP",      color=Color3.fromRGB(255,165,0)},
+    pickup_throwable      = {key="throwableESP", color=Color3.fromRGB(180,0,255)},
+    pickup_money          = {key="moneyESP",     color=Color3.fromRGB(50,255,100)},
+    container_            = {key="containerESP",  color=Color3.fromRGB(255,140,0), prefix=true},
+}
+
+local function resolvePickup(name)
+    for k, cfg in pairs(PICKUP_CONFIG) do
+        if cfg.prefix and name:sub(1, #k) == k then return cfg end
+    end
+    return PICKUP_CONFIG[name]
+end
+
+local function trackPickup(obj)
+    if trackedPickups[obj] then return end
+    trackedPickups[obj] = obj.AncestryChanged:Connect(function(_, parent)
+        if not parent then
+            RemoveHighlight(obj)
+            if trackedPickups[obj] then pcall(function() trackedPickups[obj]:Disconnect() end) end
+            trackedPickups[obj] = nil
+        end
+    end)
+end
+
+local function UpdatePickupESP()
+    for obj in pairs(highlightObjects) do
+        if obj and obj.Parent then
+            local cfg = resolvePickup(obj.Name)
+            if cfg and not Config[cfg.key] then RemoveHighlight(obj) end
+            if not Config.collectibleESP and obj:FindFirstChild("ObjectConfig") then
+                RemoveHighlight(obj)
+            end
+        end
+    end
+    local gameObjects = workspace.Game and workspace.Game.Current
+        and workspace.Game.Current.Spawned and workspace.Game.Current.Spawned.GameObjects
+    if not gameObjects then return end
+    for _, obj in ipairs(gameObjects:GetChildren()) do
+        local cfg = resolvePickup(obj.Name)
+        if cfg and Config[cfg.key] and not highlightObjects[obj] then
+            AddHighlight(obj, cfg.color, 0.3); trackPickup(obj)
+        end
+    end
+    if Config.collectibleESP then
+        local collectibleFolder = gameObjects:FindFirstChild("collectible")
+        if collectibleFolder then
+            for _, obj in ipairs(collectibleFolder:GetChildren()) do
+                if obj:IsA("Model") and not highlightObjects[obj] then
+                    AddHighlight(obj, Color3.fromRGB(255, 215, 0), 0.3)
+                    trackPickup(obj)
+                end
+            end
+        end
+    end
+end
+
+local UpdateEntityESP, buildESPTab   -- hai hàm dùng ngoài khối ESP
+do
+-- ─── ESP (HawkTokaiLib: Library.ESP) ─────────────────────────────────────────
+-- Tab ESP có 2 page: Zombie và Player.
+--   Zombie: mình tạo object bằng Library.ESP:Add, mỗi zombie một object, theo cài đặt page Zombie.
+--   Player: Library.ESP tự vẽ người chơi (Players.Enabled), dùng template Library.ESP.Settings theo page Player.
+--   GlobalConfig là OR của 2 page cho các thành phần vẽ; từng object/template quyết định ai được vẽ.
+local ESPZ = {
+    Enabled = false, MaxDistance = 1500, Color = Color3.fromRGB(255, 60, 60),
+    Box2D = true, Box2DStyle = "Full", Box2DFilled = false, Box3D = false,
+    Name = true, ShowDist = true,
+    Health = true, HealthSide = "Left", HealthGradient = true,
+    Tracer = false, TracerFrom = "Bottom",
+    Arrow = false, ArrowShape = "Triangle", ArrowPlacement = "Edge", ArrowSize = 12,
+    Highlight = false, HighlightDepth = "Through walls", FillTransparency = 0.5, OutlineTransparency = 0,
+    Skeleton = false,
+}
+
+local ESPP = {
+    Enabled = false, HideTeammates = false, AllyColor = Color3.fromRGB(0, 255, 0), Color = Color3.fromRGB(0, 200, 255),
+    TeamColours = true, FriendColours = true, FriendColor = Color3.fromRGB(0, 170, 255),
+    ShowDead = false, NearestLimit = 0,
+    Box2D = true, Box2DStyle = "Full", Box2DFilled = false, Box3D = false,
+    DisplayNames = true, TeamName = false, ShowDist = true, Speed = false, Meters = true, DynamicText = true,
+    Health = true, HealthSide = "Left", HealthGradient = true, HealthText = false, DamageText = false,
+    Tracer = false, TracerFrom = "Bottom", TracerTo = "Feet",
+    Arrow = false, ArrowShape = "Triangle", ArrowPlacement = "Edge", ArrowSize = 12, ArrowOutline = true,
+    ArrowScale = false, ArrowFade = false, ArrowMax = 0, ArrowPulse = false,
+    Highlight = false, HighlightDepth = "Through walls", FillTransparency = 0.5, OutlineTransparency = 0,
+    Skeleton = false,
+    VisibleCheck = false, VisibleOnly = false, VisibleEvery = 2,
+    VisibleColor = Color3.fromRGB(0, 255, 0), HiddenColor = Color3.fromRGB(255, 0, 0),
+    Fade = false, FadeStart = 0.6, HeadDots = false, ShowTool = false,
+    Crosshair = false, FOV = false, FOVRadius = 150,
+    Radar = false, RadarRange = 600, RadarSize = 180, Rainbow = false,
+}
+
+-- Page Zombie: mỗi dòng là một control. k = khóa trong ESPZ, lib = không có (zombie là object của mình).
+local ZOMBIE_SPEC = {
+    { g = 'Toggle & range', t = 'toggle', k = 'Enabled', n = 'Enable Zombie ESP', f = 'ZESP_On' },
+    { g = 'Toggle & range', t = 'slider', k = 'MaxDistance', n = 'Max distance', f = 'ZESP_MaxDist', min = 100, max = 5000, inc = 50, sfx = ' st' },
+    { g = 'Toggle & range', t = 'color', k = 'Color', n = 'Zombie color', f = 'ZESP_Color' },
+    { g = 'Box & name', t = 'toggle', k = 'Box2D', n = '2D box', f = 'ZESP_Box2D' },
+    { g = 'Box & name', t = 'dropdown', k = 'Box2DStyle', n = 'Box style', f = 'ZESP_BoxStyle', o = { 'Full', 'Corner' } },
+    { g = 'Box & name', t = 'toggle', k = 'Box2DFilled', n = 'Filled box', f = 'ZESP_BoxFill' },
+    { g = 'Box & name', t = 'toggle', k = 'Box3D', n = '3D box', f = 'ZESP_Box3D' },
+    { g = 'Box & name', t = 'toggle', k = 'Name', n = 'Zombie name', f = 'ZESP_Name' },
+    { g = 'Box & name', t = 'toggle', k = 'ShowDist', n = 'Distance', f = 'ZESP_Dist' },
+    { g = 'Health', t = 'toggle', k = 'Health', n = 'Health bar', f = 'ZESP_Health' },
+    { g = 'Health', t = 'dropdown', k = 'HealthSide', n = 'Health bar side', f = 'ZESP_HSide', o = { 'Left', 'Right', 'Bottom' } },
+    { g = 'Health', t = 'toggle', k = 'HealthGradient', n = 'Health gradient', f = 'ZESP_HGrad' },
+    { g = 'Lines & arrows', t = 'toggle', k = 'Tracer', n = 'Tracer', f = 'ZESP_Tracer' },
+    { g = 'Lines & arrows', t = 'dropdown', k = 'TracerFrom', n = 'Tracer from', f = 'ZESP_TFrom', o = { 'Top', 'Bottom', 'Center', 'Mouse' } },
+    { g = 'Lines & arrows', t = 'toggle', k = 'Arrow', n = 'Off-screen arrow', f = 'ZESP_Arrow' },
+    { g = 'Lines & arrows', t = 'dropdown', k = 'ArrowShape', n = 'Arrow shape', f = 'ZESP_AShape', o = { 'Triangle', 'Chevron', 'Arrow' } },
+    { g = 'Lines & arrows', t = 'dropdown', k = 'ArrowPlacement', n = 'Arrow placement', f = 'ZESP_APlace', o = { 'Edge', 'Ring' } },
+    { g = 'Lines & arrows', t = 'slider', k = 'ArrowSize', n = 'Arrow size', f = 'ZESP_ASize', min = 4, max = 30, inc = 1 },
+    { g = 'Highlight & skeleton', t = 'toggle', k = 'Highlight', n = 'Highlight', f = 'ZESP_HL' },
+    { g = 'Highlight & skeleton', t = 'dropdown', k = 'HighlightDepth', n = 'Highlight depth', f = 'ZESP_HLDepth', o = { 'Through walls', 'Behind walls' } },
+    { g = 'Highlight & skeleton', t = 'slider', k = 'FillTransparency', n = 'Fill transparency', f = 'ZESP_Fill', min = 0, max = 1, inc = 0.05 },
+    { g = 'Highlight & skeleton', t = 'slider', k = 'OutlineTransparency', n = 'Outline transparency', f = 'ZESP_Outl', min = 0, max = 1, inc = 0.05 },
+    { g = 'Highlight & skeleton', t = 'toggle', k = 'Skeleton', n = 'Skeleton', f = 'ZESP_Skel' },
+}
+
+-- Page Player: lib = đường dẫn trong Library.ESP. Không có lib = do GlobalConfig OR (xem applyESPGlobals).
+local PLAYER_SPEC = {
+    { g = 'Toggle & team', t = 'toggle', k = 'Enabled', n = 'Enable Player ESP', f = 'PESP_On', lib = { 'Players', 'Enabled' } },
+    { g = 'Toggle & team', t = 'toggle', k = 'HideTeammates', n = 'Hide teammates', f = 'PESP_HideTeam', lib = { 'Players', 'HideTeammates' } },
+    { g = 'Toggle & team', t = 'color', k = 'AllyColor', n = 'Ally color', f = 'PESP_Ally', lib = { 'Players', 'AllyColor' } },
+    { g = 'Toggle & team', t = 'color', k = 'Color', n = 'Player color', f = 'PESP_Color', lib = { 'Settings', 'Color' } },
+    { g = 'Toggle & team', t = 'toggle', k = 'TeamColours', n = 'Team colors', f = 'PESP_TeamCol', lib = { 'GlobalConfig', 'TeamColours' } },
+    { g = 'Toggle & team', t = 'toggle', k = 'FriendColours', n = 'Friend colors', f = 'PESP_FriendCol', lib = { 'GlobalConfig', 'FriendColours' } },
+    { g = 'Toggle & team', t = 'color', k = 'FriendColor', n = 'Friend color', f = 'PESP_FriendColor', lib = { 'GlobalConfig', 'FriendColor' } },
+    { g = 'Toggle & team', t = 'toggle', k = 'ShowDead', n = 'Show dead players', f = 'PESP_Dead', lib = { 'GlobalConfig', 'ShowDead' } },
+    { g = 'Toggle & team', t = 'slider', k = 'NearestLimit', n = 'Nearest players limit (0 = all)', f = 'PESP_Nearest', min = 0, max = 40, inc = 1, lib = { 'GlobalConfig', 'NearestLimit' } },
+    { g = 'Box & name', t = 'toggle', k = 'Box2D', n = '2D box', f = 'PESP_Box2D', lib = { 'Settings', 'Box2D', 'Enabled' } },
+    { g = 'Box & name', t = 'dropdown', k = 'Box2DStyle', n = 'Box style', f = 'PESP_BoxStyle', o = { 'Full', 'Corner' }, lib = { 'Settings', 'Box2D', 'Style' } },
+    { g = 'Box & name', t = 'toggle', k = 'Box2DFilled', n = 'Filled box', f = 'PESP_BoxFill', lib = { 'Settings', 'Box2D', 'Filled' } },
+    { g = 'Box & name', t = 'toggle', k = 'Box3D', n = '3D box', f = 'PESP_Box3D', lib = { 'Settings', 'Box3D', 'Enabled' } },
+    { g = 'Box & name', t = 'toggle', k = 'DisplayNames', n = 'Player names', f = 'PESP_Names', lib = { 'GlobalConfig', 'DisplayNames' } },
+    { g = 'Box & name', t = 'toggle', k = 'TeamName', n = 'Team name', f = 'PESP_TeamName', lib = { 'GlobalConfig', 'TeamName' } },
+    { g = 'Box & name', t = 'toggle', k = 'ShowDist', n = 'Distance', f = 'PESP_Dist' },
+    { g = 'Box & name', t = 'toggle', k = 'Speed', n = 'Speed (m/s)', f = 'PESP_Speed', lib = { 'GlobalConfig', 'Speed' } },
+    { g = 'Box & name', t = 'toggle', k = 'Meters', n = 'Meters', f = 'PESP_Meters', lib = { 'GlobalConfig', 'Meters' } },
+    { g = 'Box & name', t = 'toggle', k = 'DynamicText', n = 'Dynamic text', f = 'PESP_DynText', lib = { 'GlobalConfig', 'DynamicText' } },
+    { g = 'Health', t = 'toggle', k = 'Health', n = 'Health bar', f = 'PESP_Health', lib = { 'Settings', 'Health', 'Enabled' } },
+    { g = 'Health', t = 'dropdown', k = 'HealthSide', n = 'Health bar side', f = 'PESP_HSide', o = { 'Left', 'Right', 'Bottom' }, lib = { 'Settings', 'Health', 'Side' } },
+    { g = 'Health', t = 'toggle', k = 'HealthGradient', n = 'Health gradient', f = 'PESP_HGrad', lib = { 'Settings', 'Health', 'Gradient' } },
+    { g = 'Health', t = 'toggle', k = 'HealthText', n = 'Health number', f = 'PESP_HText', lib = { 'GlobalConfig', 'HealthText' } },
+    { g = 'Health', t = 'toggle', k = 'DamageText', n = 'Damage numbers', f = 'PESP_DmgText', lib = { 'GlobalConfig', 'DamageText' } },
+    { g = 'Lines & arrows', t = 'toggle', k = 'Tracer', n = 'Tracer', f = 'PESP_Tracer', lib = { 'Settings', 'Tracer', 'Enabled' } },
+    { g = 'Lines & arrows', t = 'dropdown', k = 'TracerFrom', n = 'Tracer from', f = 'PESP_TFrom', o = { 'Top', 'Bottom', 'Center', 'Mouse' }, lib = { 'Settings', 'Tracer', 'From' } },
+    { g = 'Lines & arrows', t = 'dropdown', k = 'TracerTo', n = 'Tracer to', f = 'PESP_TTo', o = { 'Feet', 'Center', 'Head' }, lib = { 'Settings', 'Tracer', 'To' } },
+    { g = 'Lines & arrows', t = 'toggle', k = 'Arrow', n = 'Arrow', f = 'PESP_Arrow', lib = { 'Settings', 'Arrow', 'Enabled' } },
+    { g = 'Lines & arrows', t = 'dropdown', k = 'ArrowShape', n = 'Arrow shape', f = 'PESP_AShape', o = { 'Triangle', 'Chevron', 'Arrow' }, lib = { 'Settings', 'Arrow', 'Shape' } },
+    { g = 'Lines & arrows', t = 'dropdown', k = 'ArrowPlacement', n = 'Arrow placement', f = 'PESP_APlace', o = { 'Edge', 'Ring' }, lib = { 'Settings', 'Arrow', 'Placement' } },
+    { g = 'Lines & arrows', t = 'slider', k = 'ArrowSize', n = 'Arrow size', f = 'PESP_ASize', min = 4, max = 30, inc = 1, lib = { 'Settings', 'Arrow', 'Size' } },
+    { g = 'Lines & arrows', t = 'toggle', k = 'ArrowOutline', n = 'Arrow outline', f = 'PESP_AOut', lib = { 'Settings', 'Arrow', 'Outline' } },
+    { g = 'Lines & arrows', t = 'toggle', k = 'ArrowScale', n = 'Scale by distance', f = 'PESP_AScale', lib = { 'Settings', 'Arrow', 'ScaleByDistance' } },
+    { g = 'Lines & arrows', t = 'toggle', k = 'ArrowFade', n = 'Fade by distance', f = 'PESP_AFade', lib = { 'Settings', 'Arrow', 'FadeByDistance' } },
+    { g = 'Lines & arrows', t = 'slider', k = 'ArrowMax', n = 'Arrow max distance (0 = no limit)', f = 'PESP_AMax', min = 0, max = 2000, inc = 50, lib = { 'Settings', 'Arrow', 'MaxDistance' } },
+    { g = 'Lines & arrows', t = 'toggle', k = 'ArrowPulse', n = 'Pulse when close', f = 'PESP_APulse', lib = { 'Settings', 'Arrow', 'Pulse' } },
+    { g = 'Highlight & skeleton', t = 'toggle', k = 'Highlight', n = 'Highlight', f = 'PESP_HL' },
+    { g = 'Highlight & skeleton', t = 'dropdown', k = 'HighlightDepth', n = 'Highlight depth', f = 'PESP_HLDepth', o = { 'Through walls', 'Behind walls' }, lib = { 'Settings', 'HighlightDepth' } },
+    { g = 'Highlight & skeleton', t = 'slider', k = 'FillTransparency', n = 'Fill transparency', f = 'PESP_Fill', min = 0, max = 1, inc = 0.05, lib = { 'Settings', 'FillTransparency' } },
+    { g = 'Highlight & skeleton', t = 'slider', k = 'OutlineTransparency', n = 'Outline transparency', f = 'PESP_Outl', min = 0, max = 1, inc = 0.05, lib = { 'Settings', 'OutlineTransparency' } },
+    { g = 'Highlight & skeleton', t = 'toggle', k = 'Skeleton', n = 'Skeleton', f = 'PESP_Skel', lib = { 'Settings', 'Skeleton', 'Enabled' } },
+    { g = 'Visibility & general', t = 'toggle', k = 'VisibleCheck', n = 'Visibility check (green/red)', f = 'PESP_VisCheck', lib = { 'GlobalConfig', 'VisibleCheck' } },
+    { g = 'Visibility & general', t = 'toggle', k = 'VisibleOnly', n = 'Only show visible players', f = 'PESP_VisOnly', lib = { 'GlobalConfig', 'VisibleOnly' } },
+    { g = 'Visibility & general', t = 'slider', k = 'VisibleEvery', n = 'Check every N frames', f = 'PESP_VisEvery', min = 1, max = 10, inc = 1, lib = { 'GlobalConfig', 'VisibleEvery' } },
+    { g = 'Visibility & general', t = 'color', k = 'VisibleColor', n = 'Visible color', f = 'PESP_VisCol', lib = { 'GlobalConfig', 'VisibleColor' } },
+    { g = 'Visibility & general', t = 'color', k = 'HiddenColor', n = 'Hidden color', f = 'PESP_HidCol', lib = { 'GlobalConfig', 'HiddenColor' } },
+    { g = 'Visibility & general', t = 'toggle', k = 'Fade', n = 'Distance fade', f = 'PESP_Fade', lib = { 'GlobalConfig', 'Fade' } },
+    { g = 'Visibility & general', t = 'slider', k = 'FadeStart', n = 'Fade start (fraction of distance)', f = 'PESP_FadeStart', min = 0.2, max = 1, inc = 0.05, lib = { 'GlobalConfig', 'FadeStart' } },
+    { g = 'Visibility & general', t = 'toggle', k = 'HeadDots', n = 'Head dots', f = 'PESP_HeadDot', lib = { 'GlobalConfig', 'HeadDots' } },
+    { g = 'Visibility & general', t = 'toggle', k = 'ShowTool', n = 'Show held weapon', f = 'PESP_Tool', lib = { 'GlobalConfig', 'ShowTool' } },
+    { g = 'Visibility & general', t = 'toggle', k = 'Crosshair', n = 'Crosshair', f = 'PESP_Cross', lib = { 'GlobalConfig', 'Crosshair' } },
+    { g = 'Visibility & general', t = 'toggle', k = 'FOV', n = 'FOV ring', f = 'PESP_FOV', lib = { 'GlobalConfig', 'FOV' } },
+    { g = 'Visibility & general', t = 'slider', k = 'FOVRadius', n = 'FOV radius', f = 'PESP_FOVR', min = 20, max = 600, inc = 5, lib = { 'GlobalConfig', 'FOVRadius' } },
+    { g = 'Visibility & general', t = 'toggle', k = 'Radar', n = 'Radar', f = 'PESP_Radar', lib = { 'GlobalConfig', 'Radar' } },
+    { g = 'Visibility & general', t = 'slider', k = 'RadarRange', n = 'Radar range (studs)', f = 'PESP_RRange', min = 50, max = 2000, inc = 25, lib = { 'GlobalConfig', 'RadarRange' } },
+    { g = 'Visibility & general', t = 'slider', k = 'RadarSize', n = 'Radar size (px)', f = 'PESP_RSize', min = 80, max = 400, inc = 10, lib = { 'GlobalConfig', 'RadarSize' } },
+    { g = 'Visibility & general', t = 'toggle', k = 'Rainbow', n = 'Rainbow', f = 'PESP_Rainbow', lib = { 'GlobalConfig', 'Rainbow' } },
+}
+
+local function setPath(root, path, value)
+    local t = root
+    for i = 1, #path - 1 do
+        local k = path[i]
+        if type(t[k]) ~= "table" then t[k] = {} end
+        t = t[k]
+    end
+    t[path[#path]] = value
+end
+
+local function getPath(root, path)
+    local t = root
+    for _, k in ipairs(path) do
+        if type(t) ~= "table" then return nil end
+        t = t[k]
+        if t == nil then return nil end
+    end
+    return t
+end
+
+-- GlobalConfig = OR của hai page cho các thành phần vẽ dùng chung.
+local function applyESPGlobals()
+    local lib = Library.ESP
+    if not (lib and lib.GlobalConfig) then return end
+    local G, Z, P = lib.GlobalConfig, ESPZ, ESPP
+    G.Boxes2D = (Z.Box2D or P.Box2D) and true or false
+    G.Boxes3D = (Z.Box3D or P.Box3D) and true or false
+    G.Health = (Z.Health or P.Health) and true or false
+    G.Tracers = (Z.Tracer or P.Tracer) and true or false
+    G.Arrows = (Z.Arrow or P.Arrow) and true or false
+    G.Skeleton = (Z.Skeleton or P.Skeleton) and true or false
+    G.Highlighters = (Z.Highlight or P.Highlight) and true or false
+    G.Billboards = Z.Name and true or false
+    G.Distance = (Z.ShowDist or P.ShowDist) and true or false
+end
+
+-- Page Player: đẩy mọi cài đặt có lib vào Library.ESP rồi đồng bộ template cho các player đang có.
+local function applyPlayerESP()
+    local lib = Library.ESP
+    if not lib then return end
+    for _, s in ipairs(PLAYER_SPEC) do
+        if s.lib then pcall(setPath, lib, s.lib, ESPP[s.k]) end
+    end
+    pcall(setPath, lib, { 'Settings', 'ESPType' }, ESPP.Highlight and 'Highlight' or 'Text')
+    pcall(function() lib:ApplyTemplate() end)
+    applyESPGlobals()
+end
+
+-- Page Zombie: object riêng cho từng zombie. Đổi cài đặt thì tăng zombieVer, zombie cũ được dựng lại.
+local zombieObjs = {}     -- [Model] = { obj = object của Library.ESP, ver = phiên bản cài đặt }
+local zombieVer = 0
+
+local function zombieSettings(npc)
+    local c = ESPZ
+    return {
+        Model = npc,
+        Name = npc.Name,
+        ESPType = c.Highlight and 'Highlight' or 'Text',
+        Color = c.Color,
+        MaxDistance = c.MaxDistance,
+        HighlightDepth = c.HighlightDepth,
+        FillTransparency = c.FillTransparency,
+        OutlineTransparency = c.OutlineTransparency,
+        Box2D = { Enabled = c.Box2D, Style = c.Box2DStyle, Filled = c.Box2DFilled, Color = c.Color },
+        Box3D = { Enabled = c.Box3D, Color = c.Color },
+        Health = { Enabled = c.Health, Side = c.HealthSide, Gradient = c.HealthGradient },
+        Tracer = { Enabled = c.Tracer, From = c.TracerFrom, Color = c.Color },
+        Arrow = { Enabled = c.Arrow, Shape = c.ArrowShape, Placement = c.ArrowPlacement, Size = c.ArrowSize, Color = c.Color },
+        Skeleton = { Enabled = c.Skeleton, Color = c.Color },
+    }
+end
+
+local function removeZombieObj(npc)
+    local rec = zombieObjs[npc]
+    zombieObjs[npc] = nil
+    if rec and rec.obj and not rec.obj.Deleted then pcall(function() rec.obj:Destroy() end) end
+end
+
+local function syncZombieESP()
+    if not Library.ESP then return end
+    local alive = {}
+    local container = ESPZ.Enabled and getEnemyContainer() or nil
+    if container then
+        for _, npc in ipairs(container:GetChildren()) do
+            if npc:IsA('Model') and not Players:GetPlayerFromCharacter(npc) then
+                local hum = npc:FindFirstChildOfClass('Humanoid')
+                if hum and hum.Health > 0 then
+                    alive[npc] = true
+                    local rec = zombieObjs[npc]
+                    if not rec or rec.ver ~= zombieVer then
+                        removeZombieObj(npc)
+                        local ok, obj = pcall(function() return Library.ESP:Add(zombieSettings(npc)) end)
+                        if ok and obj then zombieObjs[npc] = { obj = obj, ver = zombieVer } end
+                    end
+                end
+            end
+        end
+    end
+    for npc in pairs(zombieObjs) do
+        if not alive[npc] then removeZombieObj(npc) end
+    end
+end
+
+local function applyZombieESP()
+    applyESPGlobals()
+    zombieVer = zombieVer + 1
+    pcall(syncZombieESP)
+end
+
+local entityESPNext = 0
+UpdateEntityESP = function()
+    local now = os.clock()
+    if now < entityESPNext then return end
+    entityESPNext = now + 0.25
+    pcall(syncZombieESP)
+end
+
+-- Đồng bộ UI với Library.ESP (khi mở, khi nhập preset).
+local espHandles = {}     -- [Flag] = element của page Player
+local function pullESPFromLib()
+    local lib = Library.ESP
+    if not lib then return end
+    for _, s in ipairs(PLAYER_SPEC) do
+        if s.lib then
+            local v = getPath(lib, s.lib)
+            if v ~= nil then
+                ESPP[s.k] = v
+                local h = espHandles[s.f]
+                if h and h.Set then pcall(function() h:Set(v, true) end) end
+            end
+        end
+    end
+end
+
+local function onESPChanged(isPlayer)
+    if isPlayer then applyPlayerESP() else applyZombieESP() end
+end
+
+local function specToElement(page, groups, s, state, isPlayer)
+    local g = groups[s.g]
+    if not g then
+        groups._n = (groups._n or 0) + 1
+        g = page:CreateGroupbox({ Name = s.g, Side = (groups._n % 2 == 1) and 'Left' or 'Right' })
+        groups[s.g] = g
+    end
+    local h
+    if s.t == 'toggle' then
+        h = g:CreateToggle({
+            Name = s.n, Flag = s.f, CurrentValue = state[s.k] == true,
+            Callback = function(v) state[s.k] = v and true or false; onESPChanged(isPlayer) end,
+        })
+    elseif s.t == 'slider' then
+        h = g:CreateSlider({
+            Name = s.n, Flag = s.f, Range = { s.min, s.max }, Increment = s.inc,
+            Suffix = s.sfx or '', CurrentValue = state[s.k] or s.min,
+            Callback = function(v) state[s.k] = v; onESPChanged(isPlayer) end,
+        })
+    elseif s.t == 'dropdown' then
+        h = g:CreateDropdown({
+            Name = s.n, Flag = s.f, Options = s.o, CurrentOption = state[s.k],
+            MultipleOptions = false, AllowNone = false,
+            Callback = function(v) state[s.k] = v; onESPChanged(isPlayer) end,
+        })
+    elseif s.t == 'color' then
+        h = g:CreateColorPicker({
+            Name = s.n, Flag = s.f, Color = state[s.k],
+            Callback = function(c) state[s.k] = c; onESPChanged(isPlayer) end,
+        })
+    end
+    if h then espHandles[s.f] = h end
+    return h
+end
+
+buildESPTab = function(tab)
+    if not tab then return end
+    if not Library.ESP then
+        tab:CreateParagraph({ Title = 'ESP not loaded', Content = 'Could not load ESP.luau from the HawkTokaiLib repo. Check that ESP.luau is in the root, then run again.' })
+        return
+    end
+    pullESPFromLib()
+    local zPage = tab:CreateSubTab({ Name = 'Zombie' })
+    local pPage = tab:CreateSubTab({ Name = 'Player' })
+    local zGroups, pGroups = {}, {}
+    for _, s in ipairs(ZOMBIE_SPEC) do specToElement(zPage, zGroups, s, ESPZ, false) end
+    for _, s in ipairs(PLAYER_SPEC) do specToElement(pPage, pGroups, s, ESPP, true) end
+
+    local pre = pPage:CreateGroupbox({ Name = 'Preset', Side = 'Right' })
+    pre:CreateButton({
+        Name = 'Export preset (copy to clipboard)',
+        Callback = function()
+            local ok, text = pcall(function() return Library.ESP:Export() end)
+            if ok and text then
+                pcall(function() setclipboard(text) end)
+                Library:Notify({ Title = 'ESP', Content = 'Preset exported', Duration = 2 })
+            end
+        end,
+    })
+    local importText = ''
+    pre:CreateInput({
+        Name = 'Preset JSON', PlaceholderText = 'paste JSON here', CurrentValue = '',
+        Callback = function(text) importText = tostring(text or '') end,
+    })
+    pre:CreateButton({
+        Name = 'Import preset',
+        Callback = function()
+            local ok, res, reason = pcall(function() return Library.ESP:Import(importText) end)
+            if ok and res then
+                pullESPFromLib()
+                applyPlayerESP()
+                Library:Notify({ Title = 'ESP', Content = 'Preset imported', Duration = 2 })
+            else
+                Library:Notify({ Title = 'ESP', Content = tostring(reason or res or 'invalid preset'), Duration = 3 })
+            end
+        end,
+    })
+
+    applyPlayerESP()
+    applyZombieESP()
+end
+end
+
+-- ─── SILENT AIM ───────────────────────────────────────────────────────────────
+
+-- ─── AIMBOT + SHARED FOV ──────────────────────────────────────────────────────
+-- Silent Aim và Aimbot dùng chung FOV config.
+-- FOV tính theo screen pixels từ center/mouse.
+-- Wallcheck: Raycast từ camera → target, nếu hit terrain/wall trước target thì skip.
+
+local fovCircle = Drawing.new("Circle")
+fovCircle.Visible      = false
+fovCircle.Thickness    = 1
+fovCircle.Color        = Color3.new(1, 1, 1)
+fovCircle.Transparency = 0.5
+fovCircle.NumSides     = 60
+fovCircle.Filled       = false
+
+local FOV_COLOR_NORMAL = Color3.new(1, 1, 1)
+local FOV_COLOR_LOCKED = Color3.fromRGB(255, 70, 70)
+
+-- aimbotLocked: model hiện tại aimbot đang lock vào
+local aimbotLocked = nil
+
+-- ─── CROSSHAIR ────────────────────────────────────────────────────────────────
+
+local crosshairEnabled  = true
+local crosshairRotation = 0
+local crosshairHue      = 0
+
+local function setupCrosshair()
+    local pg = lp:WaitForChild("PlayerGui")
+    local old = pg:FindFirstChild("TokaiCrosshair")
+    if old then old:Destroy() end
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "TokaiCrosshair"; gui.IgnoreGuiInset = true; gui.ResetOnSpawn = false; gui.Parent = pg
+    local img = Instance.new("ImageLabel")
+    img.Name = "Crosshair"; img.AnchorPoint = Vector2.new(0.5, 0.5)
+    img.Position = UDim2.fromScale(0.5, 0.5); img.Size = UDim2.fromOffset(40, 40)
+    img.BackgroundTransparency = 1; img.Image = "rbxassetid://11763278596"
+    img.ImageTransparency = 0; img.ScaleType = Enum.ScaleType.Fit; img.Parent = gui
+    return gui, img
+end
+
+local crosshairGui, crosshairImg = setupCrosshair()
+
+RunService.RenderStepped:Connect(function(dt)
+    if not crosshairEnabled or not crosshairImg or not crosshairImg.Parent then return end
+    crosshairRotation = (crosshairRotation + 120 * dt) % 360
+    crosshairImg.Rotation = crosshairRotation
+    crosshairHue = (crosshairHue + 0.4 * dt) % 1
+    crosshairImg.ImageColor3 = Color3.fromHSV(crosshairHue, 1, 1)
+end)
+
+local function updateFOVCircle()
+    local shouldShow = Config.aimbotShowFOV and (Config.aimbotEnabled or Config.raycasting)
+    if not shouldShow then
+        fovCircle.Visible = false
+        return
+    end
+    -- cố định giữa màn hình
+    local vp = camera.ViewportSize
+    fovCircle.Position = Vector2.new(vp.X / 2, vp.Y / 2)
+    fovCircle.Radius   = Config.aimbotFOV
+    fovCircle.Color    = aimbotLocked and FOV_COLOR_LOCKED or FOV_COLOR_NORMAL
+    fovCircle.Visible  = true
+end
+
+local function isVisible(targetPos)
+    if not Config.aimbotWallCheck then return true end
+    local origin = camera.CFrame.Position
+    local direction = (targetPos - origin)
+    local dist = direction.Magnitude
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local char = lp.Character
+    if char then params.FilterDescendantsInstances = {char} end
+    local result = workspace:Raycast(origin, direction.Unit * dist, params)
+    if not result then return true end
+    -- hit something before target — check if it's the target itself
+    local hitDist = (result.Position - origin).Magnitude
+    return hitDist >= dist - 2
+end
+
+local function getScreenCenter()
+    local vp = camera.ViewportSize
+    return Vector2.new(vp.X / 2, vp.Y / 2)
+end
+
+-- body part priority list — fallback nếu part không tồn tại
+-- R6 NPC rig part names (có space)
+local PART_FALLBACKS = {
+    Head             = {"Head", "Torso", "HumanoidRootPart"},
+    Torso            = {"Torso", "HumanoidRootPart", "Head"},
+    HumanoidRootPart = {"HumanoidRootPart", "Torso", "Head"},
+    UpperTorso       = {"UpperTorso", "Torso", "HumanoidRootPart"},
+    LowerTorso       = {"LowerTorso", "Torso", "HumanoidRootPart"},
+    ["Left Arm"]     = {"Left Arm", "LeftUpperArm", "LeftLowerArm", "Torso"},
+    ["Right Arm"]    = {"Right Arm", "RightUpperArm", "RightLowerArm", "Torso"},
+    ["Left Leg"]     = {"Left Leg", "LeftUpperLeg", "LeftLowerLeg", "HumanoidRootPart"},
+    ["Right Leg"]    = {"Right Leg", "RightUpperLeg", "RightLowerLeg", "HumanoidRootPart"},
+}
+
+local function getPartFromModel(model, partName)
+    local part = model:FindFirstChild(partName)
+    if part and part:IsA("BasePart") then return part end
+    local fallbacks = PART_FALLBACKS[partName]
+    if fallbacks then
+        for _, name in ipairs(fallbacks) do
+            local p = model:FindFirstChild(name)
+            if p and p:IsA("BasePart") then return p end
+        end
+    end
+    return model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Torso") or model.PrimaryPart
+end
+
+local function getNearestEnemyInFOV()
+    local container = getEnemyContainer()
+    if not container then return nil, nil end
+    local referencePos = isMobile and getScreenCenter() or Vector2.new(camera.ViewportSize.X/2, camera.ViewportSize.Y/2)
+    local bestModel, bestPart, bestDist = nil, nil, math.huge
+
+    for _, enemy in ipairs(container:GetChildren()) do
+        if enemy:IsA("Model") then
+            local humanoid = enemy:FindFirstChild("Humanoid")
+            if humanoid and humanoid.Health > 0 then
+                -- dùng Head để tính FOV screen dist (luôn visible trên screen)
+                local head = enemy:FindFirstChild("Head") or enemy:FindFirstChild("HumanoidRootPart")
+                if head and Config.aimMaxDistance > 0 and (head.Position - camera.CFrame.Position).Magnitude > Config.aimMaxDistance then head = nil end
+                if head then
+                    local screenPt, onScreen = camera:WorldToViewportPoint(head.Position)
+                    if onScreen then
+                        local screenDist = (Vector2.new(screenPt.X, screenPt.Y) - referencePos).Magnitude
+                        if screenDist <= Config.aimbotFOV and screenDist < bestDist then
+                            -- lấy part theo config để aim vào
+                            local aimPart = getPartFromModel(enemy, Config.aimbotPart)
+                            if aimPart and isVisible(aimPart.Position) then
+                                bestModel = enemy
+                                bestPart  = aimPart
+                                bestDist  = screenDist
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return bestModel, bestPart
+end
+
+-- Silent Aim cũng dùng chung FOV + wallcheck
+local getBulwarkBackPosition   -- forward decl: def nằm dưới, tránh gọi nil
+local function getClosestHead()
+    local container = getEnemyContainer()
+    if not container then return nil end
+    local referencePos = isMobile and getScreenCenter() or Vector2.new(camera.ViewportSize.X/2, camera.ViewportSize.Y/2)
+    local bestPos, bestDist = nil, math.huge
+
+    for _, enemy in ipairs(container:GetChildren()) do
+        -- dùng Head để check FOV (luôn visible, consistent)
+        local fovPart = enemy:FindFirstChild("Head") or enemy:FindFirstChild("HumanoidRootPart") or enemy:FindFirstChild("Torso")
+        if not fovPart then continue end
+
+        local sp, onScreen = camera:WorldToViewportPoint(fovPart.Position)
+        if not onScreen then continue end
+
+        local screenDist = (Vector2.new(sp.X, sp.Y) - referencePos).Magnitude
+        if screenDist > Config.aimbotFOV or screenDist >= bestDist then continue end
+
+        -- lấy actual aim position từ silentAimPart
+        local aimPos
+        if enemy.Name == BULWARK_NAME then
+            aimPos = getBulwarkBackPosition(enemy)
+        else
+            local aimPart = getPartFromModel(enemy, Config.silentAimPart)
+            aimPos = aimPart and aimPart.Position
+        end
+        if not aimPos then continue end
+
+        if isVisible(aimPos) then
+            bestDist = screenDist
+            bestPos = aimPos
+        end
+    end
+    return bestPos
+end
+
+-- Aimbot RenderStepped — lerp camera CFrame về target
+RunService.RenderStepped:Connect(function(dt)
+    local targetModel, targetPart = getNearestEnemyInFOV()
+    aimbotLocked = targetModel
+    updateFOVCircle()
+    if not Config.aimbotEnabled then return end
+    if not targetPart then return end
+    local aimPos = targetPart.Position + Vector3.new(0, 0.15, 0)
+    local camCFrame = camera.CFrame
+    local camPos = camCFrame.Position
+    local lookVector = (aimPos - camPos).Unit
+    local targetCFrame = CFrame.new(camPos, camPos + lookVector)
+    local smoothFactor = math.clamp(1 - math.pow(Config.aimbotSmoothing, dt * 60), 0, 1)
+    camera.CFrame = camCFrame:Lerp(targetCFrame, smoothFactor)
+end)
+
+function getBulwarkBackPosition(model)
+    -- vị trí sau lưng bulwark = HumanoidRootPart.Position - LookVector * 1.5
+    local root = model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Torso")
+    if not root then return nil end
+    return root.Position - (root.CFrame.LookVector * 1.5) + Vector3.new(0, 0.5, 0)
+end
+
+RunService.Heartbeat:Connect(function()
+    if Config.raycasting and target.enabled then
+        target.position = getClosestHead()
+    else
+        target.position = nil
+    end
+end)
+
+-- ─── HEAD FORCE: route hits to the head weak point, or to Head ───────────────
+-- A weak point is an invisible part with a WeakpointProperties child (ignores_armor, damage_multiplier, instakill).
+-- A hit that already lands on a weak point is kept as it is. Any other hit on a target is sent to the weak point
+-- nearest the head when there is one, otherwise to the Head part. Plain Head skips the weak point and its
+-- ignores_armor, so an armored target absorbs the damage and does not die.
+local HEAD_WEAKPOINT_RANGE = 3
+
+local function findHeadWeakpoint(npc, head)
+    local best, bestDist = nil, HEAD_WEAKPOINT_RANGE
+    for _, d in ipairs(npc:GetDescendants()) do
+        if d:IsA("BasePart") and d:FindFirstChild("WeakpointProperties") then
+            local dist = (d.Position - head.Position).Magnitude
+            if dist < bestDist then best, bestDist = d, dist end
+        end
+    end
+    return best
+end
+
+local function applyHeadForce(hits)
+    if type(hits) ~= "table" then return end
+    local myChar = lp.Character
+    for _, entry in ipairs(hits) do
+        local target = type(entry) == "table" and entry.target
+        local current = type(entry) == "table" and entry.part
+        if typeof(target) == "Instance" and target ~= myChar
+            and typeof(current) == "Instance" and not current:FindFirstChild("WeakpointProperties") then
+            local head = target:FindFirstChild("Head")
+            if head and head:IsA("BasePart") then
+                local newPart = findHeadWeakpoint(target, head) or head
+                entry.part = newPart
+                if type(entry.cast_results) == "table" then
+                    entry.cast_results.part = newPart
+                end
+            end
+        end
+    end
+end
+
+
+-- ─── NAMECALL HOOK ────────────────────────────────────────────────────────────
+
+local RAYCAST_METHOD = "Raycast"
+local oldNamecall
+oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+    local method = getnamecallmethod()
+    if Config.antiKick and self == lp and method:lower() == "kick" then return end
+
+    -- Head Force: mọi lần RegisterHit đều đổi part thành Head (xem applyHeadForce)
+    if Config.headForce and method == "FireServer" and typeof(self) == "Instance" and self.Name == "RegisterHit" then
+        local argc = select("#", ...)
+        local args = {...}
+        applyHeadForce(args[1])
+        return oldNamecall(self, table.unpack(args, 1, argc))
+    end
+
+    -- Silent Aim + No Spread
+    if method == RAYCAST_METHOD and self == Workspace then
+        local origin, dir, params = ...
+        if params and params.CollisionGroup == "raycast_npc_neutral" then
+            local doSpread = Config.noSpread
+            local doSilent = Config.raycasting and target.position ~= nil
+            if doSpread or doSilent then
+                if doSpread then dir = camera.CFrame.LookVector * dir.Magnitude end
+                if doSilent then
+                    local toTarget = target.position - origin
+                    if toTarget.Magnitude > 0.001 then dir = toTarget.Unit * dir.Magnitude end
+                end
+                return oldNamecall(self, origin, dir, params)
+            end
+        end
+    end
+
+    return oldNamecall(self, ...)
+end))
+
+-- ─── AUTO HIT (ngân sách fired_valid của tool; melee không tốn; lọc target bằng CanSourceAttackTarget của game) ─
+
+local HIT_SLOTS = {"primary", "secondary", "melee"}
+
+local function getNamedFolder(...)
+    local node = workspace
+    for _, name in ipairs({...}) do
+        node = node and node:FindFirstChild(name)
+    end
+    return node
+end
+
+-- CanSourceAttackTarget nằm trong ReplicatedStorage nên client require được; đây là đúng hàm server dùng để nhận hit
+local canAttackFn = nil
+local function getCanAttack()
+    if canAttackFn == nil then
+        local ok, fn = pcall(function()
+            return require(game:GetService("ReplicatedStorage").Functions.Gameplay.DamageSystem.GetValues.CanSourceAttackTarget)
+        end)
+        canAttackFn = ok and fn or false
+    end
+    return canAttackFn
+end
+
+local function getSlotTool(slotName)
+    local char = lp.Character
+    return char and char:FindFirstChild(slotName) or nil
+end
+
+local function getSlotHitEvent(tool)
+    local se = tool and tool:FindFirstChild("ServerEvents")
+    local re = se and se:FindFirstChild("RegisterHit")
+    if re and re:IsA("RemoteEvent") then return re end
+    return nil
+end
+
+-- fired_valid: số lần RegisterHit server còn nhận cho tool này (mỗi lần gọi trừ 1, ReloadAmmo cộng lại)
+local function getBudget(tool)
+    local vals = tool and tool:FindFirstChild("Values")
+    local fv   = vals and vals:FindFirstChild("fired_valid")
+    if fv and fv:IsA("NumberValue") then return fv.Value end
+    return nil
+end
+
+local lastReloadAt = {}
+local function kickReload(tool)
+    if not Config.autoReload or not tool then return end
+    if (lastReloadAt[tool] or 0) > os.clock() - 1 then return end
+    lastReloadAt[tool] = os.clock()
+    local se = tool:FindFirstChild("ServerEvents")
+    local rl = se and se:FindFirstChild("ReloadAmmo")
+    if rl and rl:IsA("RemoteEvent") then pcall(function() rl:FireServer(false) end) end
+end
+
+local function getHitPart(npc)
+    return npc:FindFirstChild("Head") or npc:FindFirstChild("Torso") or npc:FindFirstChild("HumanoidRootPart")
+end
+
+local function isAliveNPC(npc)
+    local hum = npc:FindFirstChildOfClass("Humanoid")
+    return hum ~= nil and hum.Health > 0
+end
+
+-- đúng điều kiện server RegisterHit kiểm tra: có PrimaryPart + CanSourceAttackTarget(attacker, target, true, false)
+local function isValidTarget(npc)
+    if not npc:IsA("Model") or npc.PrimaryPart == nil then return false end
+    if not isAliveNPC(npc) then return false end
+    local fn = getCanAttack()
+    if fn then
+        local ok, res = pcall(fn, lp.Character, npc, true, false)
+        if not (ok and res) then return false end
+    end
+    return true
+end
+
+-- cast_results khớp GetRaycastInfoTableFromRaycastResults của game: {part, pos, normal, material, distance}
+local function buildCastResults(part)
+    local cam    = workspace.CurrentCamera
+    local origin = cam and cam.CFrame.Position or part.Position
+    local pos    = part.Position
+    local toCam  = origin - pos
+    local normal = Vector3.new(0, 1, 0)
+    if toCam.Magnitude > 0.001 then normal = toCam.Unit end
+    return {
+        part     = part,
+        pos      = pos,
+        normal   = normal,
+        material = part.Material,
+        distance = (pos - origin).Magnitude,
+    }
+end
+
+local function collectHitTargets(wantZombies, wantBosses, wantBulwark)
+    local out = {}
+    local function add(npc, kind)
+        if not isValidTarget(npc) then return end
+        local part = getHitPart(npc)
+        if part then table.insert(out, {model = npc, part = part, kind = kind}) end
+    end
+
+    if wantZombies or wantBulwark then
+        local enemies = getNamedFolder("Game", "Current", "Spawned", "NPCs", "enemies")
+        if enemies then
+            for _, npc in ipairs(enemies:GetChildren()) do
+                if npc.Name == BULWARK_NAME then
+                    if wantBulwark then add(npc, "bulwark") end
+                elseif wantZombies then
+                    add(npc, "zombie")
+                end
+            end
+        end
+    end
+
+    if wantZombies then
+        local ragdolls = getNamedFolder("Game", "Spawned", "Ragdolls")
+        local corpses  = getNamedFolder("Game", "Current", "Scene", "Map", "Corpses")
+        if ragdolls then
+            for _, npc in ipairs(ragdolls:GetChildren()) do add(npc, "zombie") end
+        end
+        if corpses then
+            for _, npc in ipairs(corpses:GetChildren()) do add(npc, "zombie") end
+        end
+    end
+
+    if wantBosses then
+        local bosses = getNamedFolder("Game", "Current", "Spawned", "NPCs", "bosses")
+        if bosses then
+            for _, npc in ipairs(bosses:GetChildren()) do add(npc, "boss") end
+        end
+    end
+
+    return out
+end
+
+local function fireHits(targets)
+    if #targets == 0 then return end
+    local char = lp.Character
+    if not char then return end
+
+    -- mỗi slot đang bật + có tool + có budget thì thành một "kênh" bắn
+    local channels = {}
+    for _, slotName in ipairs(HIT_SLOTS) do
+        local enabled = (slotName == "primary" and Config.hitPrimary)
+            or (slotName == "secondary" and Config.hitSecondary)
+            or (slotName == "melee" and Config.hitMelee)
+        if enabled then
+            local tool  = getSlotTool(slotName)
+            local event = getSlotHitEvent(tool)
+            if event then
+                local isMelee = (slotName == "melee")
+                local budget  = isMelee and math.huge or (getBudget(tool) or 0)
+                if budget < 1 then
+                    kickReload(tool)
+                else
+                    table.insert(channels, {event = event, isMelee = isMelee, remaining = budget})
+                end
+            end
+        end
+    end
+    if #channels == 0 then return end
+
+    local normalHits, bulwarkHits = {}, {}
+    for _, t in ipairs(targets) do
+        local cast = buildCastResults(t.part)
+        if cast.distance <= Config.autoHitRange then
+            local entry = {
+                cast_results = cast,
+                part         = t.part,
+                amount       = 1,
+                is_friendly  = false,
+                target       = t.model,
+            }
+            if t.kind == "bulwark" then
+                table.insert(bulwarkHits, entry)
+            else
+                table.insert(normalHits, entry)
+            end
+        end
+    end
+
+    for _, ch in ipairs(channels) do
+        -- một lần gọi RegisterHit = một lần trừ budget, nên gom tất cả target vào một lần gọi
+        if #normalHits > 0 and ch.remaining >= 1 then
+            ch.remaining = ch.remaining - 1
+            pcall(function()
+                if ch.isMelee then
+                    ch.event:FireServer(normalHits, {}, nil, true, false)
+                else
+                    ch.event:FireServer(normalHits, {})
+                end
+            end)
+        end
+        for _, entry in ipairs(bulwarkHits) do
+            if ch.remaining < 1 then break end
+            ch.remaining = ch.remaining - 1
+            local root    = char:FindFirstChild("HumanoidRootPart")
+            local backPos = getBulwarkBackPosition(entry.target)
+            if root and backPos then
+                local original = root.CFrame
+                pcall(function() root.CFrame = CFrame.new(backPos, entry.part.Position) end)
+                pcall(function()
+                    if ch.isMelee then
+                        ch.event:FireServer({entry}, {}, nil, true, false)
+                    else
+                        ch.event:FireServer({entry}, {})
+                    end
+                end)
+                pcall(function() root.CFrame = original end)
+            end
+        end
+    end
+end
+
+task.spawn(function()
+    while task.wait(0.1) do
+        local zombiesOn   = Config.autoHit or Config.churchFarm
+        local wantZombies = zombiesOn and not Config.bulwarkOnly
+        local wantBulwark = (Config.hitBulwark or zombiesOn) and true or false
+        local wantBosses  = Config.hitBosses and true or false
+        if wantZombies or wantBulwark or wantBosses then
+            pcall(function()
+                fireHits(collectHitTargets(wantZombies, wantBosses, wantBulwark))
+            end)
+        end
+    end
+end)
+
+-- ─── INFINITE AMMO & STAMINA ──────────────────────────────────────────────────
+
+task.spawn(function()
+    while task.wait(0.1) do
+        local Character = lp.Character
+        if Character then
+            local Humanoid = Character:FindFirstChild("Humanoid")
+            if Humanoid then
+                local Values = Humanoid:FindFirstChild("Values")
+                if Values then
+                    local Stamina = Values:FindFirstChild("Stamina")
+                    if Stamina and Stamina:IsA("NumberValue") then
+                        if Config.infiniteStamina then
+                            if not originalStaminaValue then originalStaminaValue = Stamina.Value end
+                            Stamina.Value = 99999
+                        else
+                            if originalStaminaValue and Stamina.Value == 99999 then
+                                Stamina.Value = originalStaminaValue; originalStaminaValue = nil
+                            end
+                        end
+                    end
+                end
+            end
+            local items = {}
+            for _, v in ipairs(Character:GetChildren()) do table.insert(items, v) end
+            local Backpack = lp:FindFirstChild("Backpack")
+            if Backpack then
+                for _, v in ipairs(Backpack:GetChildren()) do table.insert(items, v) end
+            end
+            for _, item in ipairs(items) do
+                if item:IsA("Tool") then
+                    local WeaponData = item:FindFirstChild("WeaponData")
+                    if WeaponData then
+                        local Essentials = WeaponData:FindFirstChild("Essentials")
+                        if Essentials then
+                            local Ammo = Essentials:FindFirstChild("Ammo")
+                            if Ammo and Ammo:IsA("NumberValue") then
+                                if Config.infiniteAmmo then
+                                    if originalAmmoValues[item] == nil then originalAmmoValues[item] = Ammo.Value end
+                                    Ammo.Value = Config.customAmmoCount
+                                else
+                                    if originalAmmoValues[item] ~= nil then
+                                        if Ammo.Value == Config.customAmmoCount then Ammo.Value = originalAmmoValues[item] end
+                                        originalAmmoValues[item] = nil
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end)
+
+-- ─── AUTO RELOAD ──────────────────────────────────────────────────────────────
+
+local function findReloadEvent()
+    local char = lp.Character
+    if not char then return nil end
+    for _, child in ipairs(char:GetChildren()) do
+        local se = child:FindFirstChild("ServerEvents")
+        if se then
+            local re = se:FindFirstChild("ReloadAmmo")
+            if re and re:IsA("RemoteEvent") then return re end
+        end
+    end
+    return nil
+end
+
+task.spawn(function()
+    while task.wait(Config.autoReloadInterval) do
+        if Config.autoReload then
+            pcall(function()
+                local re = findReloadEvent()
+                if re then re:FireServer(false) end
+            end)
+        end
+    end
+end)
+
+-- ─── SPEED HACK ───────────────────────────────────────────────────────────────
+
+task.spawn(function()
+    while task.wait(0.1) do
+        local Character = lp.Character
+        if not Character then continue end
+        local Humanoid = Character:FindFirstChild("Humanoid")
+        if not Humanoid then continue end
+        local Values = Humanoid:FindFirstChild("Values")
+        if not Values then continue end
+        local MiscValues = Values:FindFirstChild("MiscValues")
+        if not MiscValues then continue end
+        local DefaultWalkSpeed = MiscValues:FindFirstChild("DefaultWalkSpeed")
+        if not DefaultWalkSpeed then continue end
+        if Config.speedHack then
+            if not originalWalkSpeed then originalWalkSpeed = DefaultWalkSpeed.Value end
+            DefaultWalkSpeed.Value = Config.speedHackValue
+        else
+            if originalWalkSpeed ~= nil then
+                DefaultWalkSpeed.Value = originalWalkSpeed; originalWalkSpeed = nil
+            end
+        end
+    end
+end)
+
+-- ─── ENVIRONMENT HEARTBEAT ────────────────────────────────────────────────────
+
+RunService.Heartbeat:Connect(function()
+    if Config.nofog then Lighting.FogEnd = 100000 else Lighting.FogEnd = originalFogEnd end
+    if Config.fullbright then
+        Lighting.Brightness = 3; Lighting.GlobalShadows = false
+    else
+        Lighting.Brightness = originalBrightness; Lighting.GlobalShadows = true
+    end
+    UpdatePickupESP()
+    UpdateEntityESP()
+end)
+
+-- ─── UI ───────────────────────────────────────────────────────────────────────
+
+-- ─── EXTRA FEATURES (gộp từ reignfall.txt / dump / reignfall_aimbot.txt) ─────
+
+local TeleportService = game:GetService("TeleportService")
+local HttpService     = game:GetService("HttpService")
+local VirtualUser     = game:GetService("VirtualUser")
+
+local function notify(msg)
+    local ok = pcall(function() Library:Notify({ Title = 'Tokai HUB', Content = tostring(msg), Duration = 3 }) end)
+    if not ok then warn("[Tokai] " .. tostring(msg)) end
+end
+
+-- ─── TELEPORT ─────────────────────────────────────────────────────────────────
+
+local CHURCH_SAFEZONE_CF = CFrame.new(76, 275, -27)                                     -- từ dump
+local CARD_READER_CF     = CFrame.new(-336, 265.69964599609, -46.704803466797)          -- từ reignfall.txt
+local FUSE_BOX_CF        = CFrame.new(-415.99987792969, 246.27496337891, -14.595000267029) -- từ reignfall.txt
+
+local OBJECTIVE_ITEMS = {
+    "item_bolt_cutters", "item_keycard_perla", "item_fuse", "item_fuel", "item_c4",
+    "item_code_safe", "item_diesel", "item_supplies_food", "item_supplies_water",
+    "item_tire_truck", "item_turret_ammo",
+}
+
+local selectedPlayer = nil
+
+local function teleportTo(cf)
+    local char = lp.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then notify("no character yet"); return end
+    hrp.CFrame = cf
+end
+
+local function teleportToObjective()
+    local gameFolder = workspace:FindFirstChild("Game")
+    local current    = gameFolder and gameFolder:FindFirstChild("Current")
+    local spawned    = current and current:FindFirstChild("Spawned")
+    local objects    = spawned and spawned:FindFirstChild("GameObjects")
+    local missions   = objects and objects:FindFirstChild("mission_item")
+    if not missions then notify("mission_item not found"); return end
+    for _, name in ipairs(OBJECTIVE_ITEMS) do
+        local obj = missions:FindFirstChild(name, true)
+        if obj then
+            local part = obj:IsA("BasePart") and obj or obj:FindFirstChildWhichIsA("BasePart", true)
+            if part then
+                teleportTo(part.CFrame + Vector3.new(0, 5, 0))
+                return
+            end
+        end
+    end
+    notify("no objective on this map")
+end
+
+local function getOtherPlayerNames()
+    local names = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= lp then table.insert(names, p.Name) end
+    end
+    table.sort(names)
+    return names
+end
+
+local function teleportToSelectedPlayer()
+    if not selectedPlayer then notify("no player selected"); return end
+    local other = Players:FindFirstChild(selectedPlayer)
+    local root  = other and other.Character and other.Character:FindFirstChild("HumanoidRootPart")
+    if not root then notify("player has no character"); return end
+    teleportTo(root.CFrame * CFrame.new(0, 3, 0))
+end
+
+-- ─── SERVER ───────────────────────────────────────────────────────────────────
+
+local function rejoinServer()
+    pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, lp) end)
+end
+
+local function serverHop()
+    local okGet, body = pcall(function()
+        return game:HttpGet("https://games.roblox.com/v1/games/" .. tostring(game.GameId) .. "/servers/Public?sortOrder=Asc&limit=100")
+    end)
+    if not okGet then notify("could not load the server list"); return end
+    local okDec, data = pcall(function() return HttpService:JSONDecode(body) end)
+    if not okDec or type(data) ~= "table" or type(data.data) ~= "table" then
+        notify("server list error")
+        return
+    end
+    for _, s in ipairs(data.data) do
+        if s.id ~= game.JobId and type(s.playing) == "number" and type(s.maxPlayers) == "number" and s.playing < s.maxPlayers then
+            notify("hopping to server " .. s.playing .. "/" .. s.maxPlayers)
+            pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, s.id, lp) end)
+            return
+        end
+    end
+    notify("no empty server found")
+end
+
+-- ─── ANTI AFK (Anti Kick nằm trong namecall hook phía trên) ───────────────────
+
+local afkConn = lp.Idled:Connect(function()
+    if not Config.antiAFK then return end
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new())
+    end)
+end)
+
+-- ─── NO CLIP ──────────────────────────────────────────────────────────────────
+
+local noclipSaved = {}   -- [BasePart] = CanCollide gốc
+
+local function restoreNoClip()
+    for part, orig in pairs(noclipSaved) do
+        if part and part.Parent then pcall(function() part.CanCollide = orig end) end
+    end
+    noclipSaved = {}
+end
+
+local noclipConn = RunService.Stepped:Connect(function()
+    if not Config.noClip then return end
+    local char = lp.Character
+    if not char then return end
+    for _, part in ipairs(char:GetDescendants()) do
+        if part:IsA("BasePart") and part.CanCollide then
+            if noclipSaved[part] == nil then noclipSaved[part] = true end
+            part.CanCollide = false
+        end
+    end
+end)
+
+-- ─── HIPHEIGHT ────────────────────────────────────────────────────────────────
+
+local hipOriginal = nil
+
+task.spawn(function()
+    while task.wait(0.25) do
+        local char = lp.Character
+        local hum  = char and char:FindFirstChildOfClass("Humanoid")
+        if hum then
+            if Config.hipHeightOn then
+                if hipOriginal == nil then hipOriginal = hum.HipHeight end
+                pcall(function() hum.HipHeight = Config.hipHeight end)
+            elseif hipOriginal ~= nil then
+                pcall(function() hum.HipHeight = hipOriginal end)
+                hipOriginal = nil
+            end
+        end
+    end
+end)
+
+-- ─── AVOID ZOMBIES ────────────────────────────────────────────────────────────
+
+local avoidConn = RunService.Heartbeat:Connect(function()
+    if not Config.avoidZombies then return end
+    local char      = lp.Character
+    local hrp       = char and char:FindFirstChild("HumanoidRootPart")
+    local container = getEnemyContainer()
+    if not (hrp and container) then return end
+
+    local nearest, nearestDist = nil, math.huge
+    for _, npc in ipairs(container:GetChildren()) do
+        local root = npc:IsA("Model") and npc:FindFirstChild("HumanoidRootPart")
+        if root then
+            local d = (root.Position - hrp.Position).Magnitude
+            if d < nearestDist then nearest, nearestDist = root, d end
+        end
+    end
+
+    if nearest and nearestDist < Config.avoidDistance then
+        local away = hrp.Position - nearest.Position
+        if away.Magnitude > 0.01 then
+            local newPos = hrp.Position + away.Unit * (Config.avoidDistance - nearestDist + 1)
+            pcall(function() hrp.CFrame = CFrame.new(newPos, newPos + hrp.CFrame.LookVector) end)
+        end
+    end
+end)
+
+-- Aim hotkey: Window:BindToggle trong nhóm Combat > Aimbot (xem phần UI).
+
+-- ─── FPS CAP / FPS BOOSTER ────────────────────────────────────────────────────
+
+local function applyFpsCap()
+    if not setfpscap then notify("executor has no setfpscap"); return end
+    local value = Config.fpsCapOn and Config.fpsCap or 0
+    pcall(function() setfpscap(value) end)
+end
+
+local boosterOn    = false
+local boosterSaved = {}   -- { {instance, prop, original}, ... }
+
+local function setProp(inst, prop, value)
+    local okRead, orig = pcall(function() return inst[prop] end)
+    if not okRead then return end
+    if pcall(function() inst[prop] = value end) then
+        table.insert(boosterSaved, {inst, prop, orig})
+    end
+end
+
+local function setBooster(on)
+    if on == boosterOn then return end
+    boosterOn = on
+    if on then
+        pcall(function() setProp(settings().Rendering, "QualityLevel", Enum.QualityLevel.Level01) end)
+        setProp(Lighting, "GlobalShadows", false)
+        for _, child in ipairs(Lighting:GetChildren()) do
+            if child:IsA("PostEffect") then setProp(child, "Enabled", false) end
+        end
+        for _, d in ipairs(workspace:GetDescendants()) do
+            if d:IsA("BasePart") then
+                setProp(d, "CastShadow", false)
+            elseif d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam") or d:IsA("Smoke") or d:IsA("Fire") or d:IsA("Sparkles") then
+                setProp(d, "Enabled", false)
+            elseif d:IsA("Decal") or d:IsA("Texture") then
+                setProp(d, "Transparency", 1)
+            end
+        end
+        notify("FPS Booster: ON")
+    else
+        for _, rec in ipairs(boosterSaved) do
+            pcall(function() rec[1][rec[2]] = rec[3] end)
+        end
+        boosterSaved = {}
+        notify("FPS Booster: OFF")
+    end
+end
+
+-- ─── WEAPON SKIN (client-side: đổi StringValue SkinName của tool đang cầm) ────
+
+local SKIN_NAMES = { "abyss","alpha","batscare","benjamins","binded","black_ties","blank_slate","bronze_lining","camo_arctic","camo_desert","camo_woodland","clawmarks","cloaked","competitor","corrosion","cut_amber","cut_amethyst","cut_diamond","cut_emerald","cut_heliodor","cut_ruby","cut_sapphire","cut_topaz","deceazed","desert_pixels","digital_red","disease","dominator","dust storm","equinox","fighter_stripes","foggy_blue","funder_gold","gemmy","glassy_skies","gold","green_zone","greenland","grotesque","hand","heat","hellstorm","impact","infection","killer_princess","kintsugi_ash","kintsugi_charred","kovrovkan_green","legacy","limbo","loam","markdown","molded","molten","morbius","nebula","nitro","nostalic","old_brown","plague","platinum","plazma","plum","post_world","power_drill","predator","primal","redwood","retro","retrowaves","rusted","scarlet","shade","shadows","shards","shelled","shore","skin_sections","spectral","spray_mudskip","spray_savanna","stalker","storm","swapper","teutonic","trivasty","urgent","vemius","war_marks","warmup","winterstorm","woody","xmas_1","zebra" }
+local skinPick   = {primary = false, secondary = false, melee = false}
+local skinChoice = SKIN_NAMES[1]
+
+local function applySkin()
+    local char = lp.Character
+    if not char then notify("no character yet"); return end
+    local changed = 0
+    for _, child in ipairs(char:GetChildren()) do
+        if child:IsA("Tool") and skinPick[child.Name] then
+            local data = child:FindFirstChild("WeaponData")
+            local sv   = data and data:FindFirstChild("SkinName")
+            if sv and pcall(function() sv.Value = skinChoice end) then
+                changed = changed + 1
+            end
+        end
+    end
+    if changed == 0 then notify("select a weapon (primary/secondary/melee) and hold it")
+    else notify("skin changed: " .. skinChoice) end
+end
+-- ─── DUMP FEATURES (mtc dump: Menu.TrySelfRespawning, Misc.ActivateAbility) ──
+
+local RepStore = game:GetService("ReplicatedStorage")
+
+local respawnFns      = nil
+local abilityFns      = nil
+local lastAbilityCast = 0
+
+local function getGameObjectsFolder()
+    local gameFolder = workspace:FindFirstChild("Game")
+    local current    = gameFolder and gameFolder:FindFirstChild("Current")
+    local spawned    = current and current:FindFirstChild("Spawned")
+    return spawned and spawned:FindFirstChild("GameObjects")
+end
+
+-- TP tới vị trí thật của object trong GameObjects; không thấy thì dùng tọa độ dự phòng
+local function teleportToGameObject(name, fallbackCF)
+    local folder = getGameObjectsFolder()
+    local obj    = folder and folder:FindFirstChild(name, true)
+    if obj then
+        local part = obj:IsA("BasePart") and obj or obj:FindFirstChildWhichIsA("BasePart", true)
+        if part then
+            teleportTo(part.CFrame + Vector3.new(0, 5, 0))
+            return
+        end
+    end
+    if fallbackCF then
+        teleportTo(fallbackCF)
+    else
+        notify(name .. " not found on this map")
+    end
+end
+
+-- Auto Respawn: đúng logic ReadyUp của MENU (game_state == "playing" và CanRespawnPlayer)
+local function getRespawnFns()
+    if respawnFns then return respawnFns end
+    local ok, fns = pcall(function()
+        local F = RepStore.Functions
+        return {
+            settings   = require(F.Loadout.GameHandler.GetGameSettingsValueItems),
+            canRespawn = require(F.Game.SpawningPlayer.Checks.CanRespawnPlayer),
+        }
+    end)
+    if ok then respawnFns = fns end
+    return respawnFns
+end
+
+task.spawn(function()
+    while task.wait(1.5) do
+        if Config.autoRespawn then
+            pcall(function()
+                local fns = getRespawnFns()
+                if not fns then return end
+                local gs = fns.settings()
+                if gs.game_state and gs.game_state.Value == "playing" and fns.canRespawn(lp) then
+                    RepStore.Events.Controls.Menu.TrySelfRespawning:FireServer()
+                end
+            end)
+        end
+    end
+end)
+
+-- Auto Ability: chỉ bắn ability KHÔNG placeable, gate bằng đúng module của game
+local function getAbilityFns()
+    if abilityFns then return abilityFns end
+    local ok, fns = pcall(function()
+        local F = RepStore.Functions
+        return {
+            info  = require(F.Abilities.AbilityData.GetAbilityInfoFromCharacter),
+            can   = require(F.Abilities.Gameplay.CanActivateAbility),
+            state = require(F.CharacterValues.StateValues.CheckCharacterState),
+            fetch = require(F.Abilities.FetchAbilityInfo),
+        }
+    end)
+    if ok then abilityFns = fns end
+    return abilityFns
+end
+
+task.spawn(function()
+    while task.wait(0.5) do
+        if Config.autoAbility then
+            pcall(function()
+                local fns  = getAbilityFns()
+                local char = lp.Character
+                local hum  = char and char:FindFirstChildOfClass("Humanoid")
+                if not (fns and char and hum and hum.Health > 0) then return end
+                if fns.state(nil, "incapacitated", char) then return end
+                local info = fns.info(char)
+                if not (info and info.ability_data) then return end
+                local _, _, abilSet = fns.fetch(info.ability_name)
+                if not (abilSet and abilSet.ability_settings) then return end
+                if abilSet.ability_settings.is_placeable then return end
+                if not fns.can(char, info.ability_data) then return end
+                if os.clock() - lastAbilityCast < 1 then return end
+                lastAbilityCast = os.clock()
+                RepStore.Events.Controls.Misc.ActivateAbility:FireServer({})
+            end)
+        end
+    end
+end)
+-- ─── TELEPORT: mission item (Fuse Manually) ───────────────────────────────────
+
+local function teleportToMissionItem(itemName)
+    local folder   = getGameObjectsFolder()
+    local missions = folder and folder:FindFirstChild("mission_item")
+    local obj      = missions and missions:FindFirstChild(itemName, true)
+    if not obj then notify(itemName .. " not found on this map"); return end
+    local part = obj:IsA("BasePart") and obj or obj:FindFirstChildWhichIsA("BasePart", true)
+    if part then teleportTo(part.CFrame + Vector3.new(0, 5, 0)) end
+end
+
+-- ─── BRING ZOMBIES (port từ reignfall.txt: kéo zombie tới trước mặt, khoảng cách = Config.bringDistance) ─
+
+local function getBringFolders()
+    local list    = {}
+    local enemies = getNamedFolder("Game", "Current", "Spawned", "NPCs", "enemies")
+    local corpses = getNamedFolder("Game", "Current", "Scene", "Map", "Corpses")
+    if enemies then table.insert(list, enemies) end
+    if corpses then table.insert(list, corpses) end
+    return list
+end
+
+local bringConn = RunService.Heartbeat:Connect(function()
+    if not Config.bringZombies then return end
+    local char = lp.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    for _, folder in ipairs(getBringFolders()) do
+        for _, npc in ipairs(folder:GetChildren()) do
+            local root = npc:IsA("Model") and npc:FindFirstChild("HumanoidRootPart")
+            if root and root:IsA("BasePart") then
+                pcall(function()
+                    root.CFrame = hrp.CFrame * CFrame.new(0, 0, Config.bringDistance)
+                    for _, d in ipairs(npc:GetDescendants()) do
+                        if d:IsA("BasePart") then d.CanCollide = false end
+                    end
+                end)
+            end
+        end
+    end
+end)
+
+-- ─── CHURCH FARM (port từ reignfall.txt; bản gốc không bao giờ bật flag nên farm không chạy) ─
+
+local CHURCH_FARM_CF = CFrame.new(79, 258, -59)
+local churchSavedCF  = nil
+local churchToken    = 0
+
+local function setChurchFarm(on)
+    Config.churchFarm = on and true or false
+    local char = lp.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    churchToken = churchToken + 1
+    local myToken = churchToken
+    if on then
+        if hrp then churchSavedCF = hrp.CFrame end
+        task.spawn(function()
+            while Config.churchFarm and churchToken == myToken do
+                local c = lp.Character
+                local r = c and c:FindFirstChild("HumanoidRootPart")
+                if r then pcall(function() r.CFrame = CHURCH_FARM_CF end) end
+                task.wait(0.5)
+            end
+        end)
+    else
+        if hrp and churchSavedCF then pcall(function() hrp.CFrame = churchSavedCF end) end
+        churchSavedCF = nil
+    end
+end
+
+-- ─── ALL MAPS SAFEZONE (platform trên map, port từ reignfall.txt) ─────────────
+
+local SKY_HEIGHT = 80
+local skyPart    = nil
+local skyConn    = nil
+local skySavedCF = nil
+
+local function getMapModel()
+    local g   = workspace:FindFirstChild("Game")
+    local cur = g and g:FindFirstChild("Current")
+    local sc  = cur and cur:FindFirstChild("Scene")
+    local m   = (sc and sc:FindFirstChild("Map")) or (cur and cur:FindFirstChild("Map"))
+    if m and m:IsA("Model") then return m end
+    return nil
+end
+
+local function getSkyPosition()
+    local m = getMapModel()
+    if not m then return nil end
+    local cf, size = m:GetBoundingBox()
+    return Vector3.new(cf.Position.X, cf.Position.Y + size.Y / 2 + SKY_HEIGHT, cf.Position.Z)
+end
+
+local function setSkyZone(on)
+    Config.skyZone = on and true or false
+    if skyConn then skyConn:Disconnect(); skyConn = nil end
+    if skyPart then pcall(function() skyPart:Destroy() end); skyPart = nil end
+    local char = lp.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    if not on then
+        if hrp and skySavedCF then pcall(function() hrp.CFrame = skySavedCF end) end
+        skySavedCF = nil
+        return
+    end
+    local pos = getSkyPosition()
+    if not (pos and hrp) then
+        Config.skyZone = false
+        notify("map not found to create the sky zone")
+        return
+    end
+    skySavedCF = hrp.CFrame
+    skyPart = Instance.new("Part")
+    skyPart.Name = "TokaiSkyBlock"
+    skyPart.Size = Vector3.new(12, 1, 12)
+    skyPart.Anchored = true
+    skyPart.CanCollide = true
+    skyPart.CanTouch = false
+    skyPart.CanQuery = false
+    skyPart.Transparency = 1
+    skyPart.Position = pos
+    skyPart.Parent = workspace
+    pcall(function() hrp.CFrame = CFrame.new(pos + Vector3.new(0, skyPart.Size.Y / 2 + 3, 0)) end)
+    skyConn = RunService.Heartbeat:Connect(function()
+        if not Config.skyZone or not skyPart then return end
+        local c = lp.Character
+        local r = c and c:FindFirstChild("HumanoidRootPart")
+        local newPos = getSkyPosition()
+        if not (r and newPos) then return end
+        skyPart.Position = newPos
+        local stand = newPos + Vector3.new(0, skyPart.Size.Y / 2 + 3, 0)
+        if (r.Position - stand).Magnitude > 5 then
+            pcall(function() r.CFrame = CFrame.new(stand) end)
+        end
+    end)
+end
+
+-- ─── FPS BOOSTER V2 (port từ reignfall.txt: lưu từng property, khôi phục khi tắt) ─
+
+local boosterV2On    = false
+local boosterV2Saved = {}   -- [instance] = { prop = original }
+local boosterV2Conn  = nil
+
+local function saveV2(inst, prop, value)
+    local rec = boosterV2Saved[inst]
+    if not rec then rec = {}; boosterV2Saved[inst] = rec end
+    if rec[prop] == nil then
+        local okRead, orig = pcall(function() return inst[prop] end)
+        if okRead and orig ~= nil then rec[prop] = orig end
+    end
+    pcall(function() inst[prop] = value end)
+end
+
+local function applyBoosterV2(d)
+    if not boosterV2On or not d or not d.Parent then return end
+    if d:IsA("BasePart") then
+        saveV2(d, "CastShadow", false)
+        saveV2(d, "Reflectance", 0)
+        saveV2(d, "Material", Enum.Material.SmoothPlastic)
+    elseif d:IsA("Decal") or d:IsA("Texture") then
+        saveV2(d, "Transparency", 1)
+    elseif d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam") or d:IsA("Smoke") or d:IsA("Fire") or d:IsA("Sparkles") then
+        saveV2(d, "Enabled", false)
+    elseif d:IsA("PointLight") or d:IsA("SpotLight") or d:IsA("SurfaceLight") then
+        saveV2(d, "Enabled", false)
+    end
+end
+
+local function setBoosterV2(on)
+    boosterV2On = on and true or false
+    Config.fpsBoosterV2 = boosterV2On
+    if boosterV2On then
+        saveV2(Lighting, "GlobalShadows", false)
+        saveV2(Lighting, "FogEnd", 100000)
+        for _, d in ipairs(workspace:GetDescendants()) do applyBoosterV2(d) end
+        if not boosterV2Conn then
+            boosterV2Conn = workspace.DescendantAdded:Connect(function(d)
+                if boosterV2On then task.defer(applyBoosterV2, d) end
+            end)
+        end
+    else
+        if boosterV2Conn then boosterV2Conn:Disconnect(); boosterV2Conn = nil end
+        for inst, rec in pairs(boosterV2Saved) do
+            for prop, orig in pairs(rec) do
+                pcall(function() inst[prop] = orig end)
+            end
+        end
+        boosterV2Saved = {}
+    end
+end
+-- ─── CHARACTER FLAGS + INTERACTABLES (mtc: CharacterStats, tag spawned_interactables, Interact remote) ─
+
+local CollectionService = game:GetService("CollectionService")
+
+local function getCharStat(name)
+    local char  = lp.Character
+    local stats = char and char:FindFirstChild("CharacterStats")
+    return stats and stats:FindFirstChild(name)
+end
+
+-- chỉ khôi phục giá trị mình đã đổi, không đè skill/status của game
+local runGunSet, jumpSet = false, false
+local origRunGun, origJump = false, 30
+
+local canRunSet, origCanRun = false, true
+local function applyCharFlags()
+    local rg = getCharStat("can_run_and_gun")
+    if rg and rg:IsA("BoolValue") then
+        if Config.runAndGun then
+            if not runGunSet then origRunGun = rg.Value; runGunSet = true end
+            rg.Value = true
+        elseif runGunSet then
+            rg.Value = origRunGun; runGunSet = false
+        end
+    end
+
+    local cr = getCharStat("can_run")
+    if cr and cr:IsA("BoolValue") then
+        if Config.sprintAnywhere then
+            if not canRunSet then origCanRun = cr.Value; canRunSet = true end
+            cr.Value = true
+        elseif canRunSet then
+            cr.Value = origCanRun; canRunSet = false
+        end
+    end
+    local jp = getCharStat("base_jump_power")
+    if jp and jp:IsA("NumberValue") then
+        if Config.jumpOn then
+            if not jumpSet then origJump = jp.Value; jumpSet = true end
+            jp.Value = Config.jumpPower
+        elseif jumpSet then
+            jp.Value = origJump; jumpSet = false
+        end
+    end
+end
+
+task.spawn(function()
+    while task.wait(0.25) do
+        pcall(applyCharFlags)
+    end
+end)
+
+-- IsInteractable / GetInteractionSet của game (đúng cách game kiểm tra object có thể interact)
+local interactFns = nil
+local function getInteractFns()
+    if interactFns then return interactFns end
+    local ok, fns = pcall(function()
+        local F = RepStore.Functions
+        return {
+            isInteractable = require(F.Interactables.IsInteractable),
+        }
+    end)
+    if ok then interactFns = fns end
+    return interactFns
+end
+
+local function isInteractableObj(obj)
+    local fns = getInteractFns()
+    if not fns then return false end
+    local ok, res = pcall(fns.isInteractable, obj)
+    return ok and res and true or false
+end
+
+-- Interactable ESP
+local espTracked = {}
+
+local function refreshInteractEsp()
+    if not Config.interactEspOn then
+        for obj in pairs(espTracked) do pcall(RemoveHighlight, obj) end
+        espTracked = {}
+        return
+    end
+    for _, obj in ipairs(CollectionService:GetTagged("spawned_interactables")) do
+        if obj.Name ~= "collectible_pickup" and not espTracked[obj] and isInteractableObj(obj) then
+            pcall(AddHighlight, obj, Color3.fromRGB(0, 255, 255), 0.5)
+            espTracked[obj] = true
+        end
+    end
+end
+
+task.spawn(function()
+    while task.wait(1) do
+        if Config.interactEspOn or next(espTracked) ~= nil then
+            pcall(refreshInteractEsp)
+        end
+    end
+end)
+
+local function WrapSection(Groupbox)
+    local S = {}
+    function S:AddToggle(Data)
+        local Flag = tostring(Data.Flag or Data.Name or "T")
+        return Groupbox:CreateToggle({
+            Name = tostring(Data.Name or Flag),
+            Flag = Flag,
+            CurrentValue = Data.Default == true,
+            Callback = Data.Callback or function() end,
+        })
+    end
+    function S:AddSlider(Data)
+        local Flag = tostring(Data.Flag or Data.Name or "S")
+        local digits = tonumber(Data.Rounding) or 0
+        return Groupbox:CreateSlider({
+            Name = tostring(Data.Name or Flag),
+            Flag = Flag,
+            Range = { Data.Min or 0, Data.Max or 100 },
+            Increment = 10 ^ (-digits),
+            Suffix = Data.Suffix or "",
+            CurrentValue = Data.Default or Data.Min or 0,
+            Callback = Data.Callback or function() end,
+        })
+    end
+    function S:AddDropdown(Data)
+        local Flag = tostring(Data.Flag or Data.Name or "D")
+        local values = Data.Values or {}
+        return Groupbox:CreateDropdown({
+            Name = tostring(Data.Name or Flag),
+            Flag = Flag,
+            Options = values,
+            CurrentOption = Data.Default or values[1],
+            MultipleOptions = false,
+            AllowNone = true,
+            Callback = Data.Callback or function() end,
+        })
+    end
+    function S:AddButton(Data)
+        return Groupbox:CreateButton({
+            Name = tostring(Data.Name or "Button"),
+            Callback = Data.Callback or function() end,
+        })
+    end
+    return S
+end
+
+local function DrawSection(Tab, Name, Position)
+    local side = string.lower(Position or "left") == "right" and "Right" or "Left"
+    return WrapSection(Tab:CreateGroupbox({ Name = Name, Side = side }))
+end
+
+local Window = Library:CreateWindow({
+    Name = 'Tokai HUB - Reign Fall',
+    LoadingSubtitle = 'Reign Fall',
+    ToggleUIKeybind = 'RightControl',
+    ConfigurationSaving = { FolderName = 'TokaiHub_ReignFall' },
+    ToggleButton = { Platform = 'Both', Icon = 'layout-grid' },
+    Backdrop = false,
+})
+local T_Combat   = Window:CreateTab({ Name = 'Combat', Icon = 'crosshair' })
+local T_Visuals  = Window:CreateTab({ Name = 'Visuals', Icon = 'eye' })
+local T_Utility  = Window:CreateTab({ Name = 'Utility', Icon = 'wrench' })
+local T_ESP      = Window:CreateTab({ Name = 'ESP', Desc = 'HawkTokaiLib ESP', Icon = 'users' })
+local T_Settings = Window:CreateTab({ Name = 'UI Settings', Icon = 'settings' })
+
+-- COMBAT
+do -- Combat tab: one page per feature, one box per group
+    local CombatAimbot = T_Combat:CreateSubTab({ Name = 'Aimbot' })
+    local CombatSilent = T_Combat:CreateSubTab({ Name = 'Silent Aim' })
+    local CombatAuto   = T_Combat:CreateSubTab({ Name = 'Auto Hit' })
+    local CombatHead   = T_Combat:CreateSubTab({ Name = 'Head Force' })
+    local CombatGuns   = T_Combat:CreateSubTab({ Name = 'Gun Mods' })
+    local CombatBring  = T_Combat:CreateSubTab({ Name = 'Bring' })
+    local CombatHitbox = T_Combat:CreateSubTab({ Name = 'Hitbox' })
+    local S_Aim    = DrawSection(CombatAimbot, 'Aimbot', 'left')
+    local S_Silent = DrawSection(CombatSilent, 'Silent Aim', 'left')
+    local S_Auto   = DrawSection(CombatAuto, 'Auto Hit', 'left')
+    local S_Slots  = DrawSection(CombatAuto, 'Hit Slots', 'right')
+    local S_Head   = DrawSection(CombatHead, 'Head Force', 'left')
+    local S_Rate   = DrawSection(CombatGuns, 'Rate of Fire', 'left')
+    local S_Melee  = DrawSection(CombatGuns, 'Pump & Melee', 'right')
+    local S_Acc    = DrawSection(CombatGuns, 'Aim & Accuracy', 'left')
+    local S_Pierce = DrawSection(CombatGuns, 'Pierce', 'right')
+    local S_Bring  = DrawSection(CombatBring, 'Bring Zombies', 'left')
+    local S_Hitbox = DrawSection(CombatHitbox, 'Hitbox', 'left')
+local aimbotToggle = S_Aim:AddToggle({Name='Aimbot', Flag='Aimbot', Default=false, Callback=function(v) Config.aimbotEnabled=v end})
+Window:BindToggle(aimbotToggle, Config.aimKey, "Toggle")
+S_Silent:AddToggle({Name='Silent Aim', Flag='SilentAim', Default=false, Callback=function(v) Config.raycasting=v end})
+S_Aim:AddToggle({Name='Show FOV',   Flag='ShowFOV',   Default=true,  Callback=function(v) Config.aimbotShowFOV=v end})
+S_Aim:AddToggle({Name='Crosshair',  Flag='Crosshair', Default=true,  Callback=function(v)
+    crosshairEnabled = v
+    if crosshairImg then crosshairImg.Visible = v end
+end})
+S_Aim:AddToggle({Name='Wall Check', Flag='WallCheck', Default=true,  Callback=function(v) Config.aimbotWallCheck=v end})
+S_Aim:AddDropdown({Name='Aimbot Part', Flag='AimbotPart',
+    Values={'Head','Torso','HumanoidRootPart','Left Arm','Right Arm','Left Leg','Right Leg'},
+    Default='Head', Callback=function(v) Config.aimbotPart=v end})
+S_Silent:AddDropdown({Name='Silent Part', Flag='SilentPart',
+    Values={'Head','Torso','HumanoidRootPart','Left Arm','Right Arm','Left Leg','Right Leg'},
+    Default='Head', Callback=function(v) Config.silentAimPart=v end})
+S_Aim:AddSlider({Name='FOV', Flag='AimbotFOV', Default=120, Min=10, Max=500, Rounding=0, Suffix=' px', Callback=function(v) Config.aimbotFOV=v end})
+S_Aim:AddSlider({Name='Smoothing', Flag='Smoothing', Default=18, Min=1, Max=99, Rounding=0, Suffix='%', Callback=function(v) Config.aimbotSmoothing=v/100 end})
+S_Auto:AddToggle({Name='Auto Hit',   Flag='AutoHit',   Default=false, Callback=function(v) Config.autoHit=v end})
+S_Acc:AddToggle({Name='No Recoil',  Flag='NoRecoil',  Default=false, Callback=function(v) Config.noRecoil=v end})
+S_Acc:AddToggle({Name='No Spread',  Flag='NoSpread',  Default=false, Callback=function(v) Config.noSpread=v end})
+S_Aim:AddToggle({Name='Aim Hotkey (E)', Flag='AimHotkey', Default=true, Callback=function(v) Config.aimHotkey=v; if aimbotToggle then Window:BindToggle(aimbotToggle, v and Config.aimKey or nil, "Toggle") end end})
+S_Aim:AddSlider({Name='Aim Max Dist (0=off)', Flag='AimMaxDist',  Default=200, Min=0, Max=1000, Rounding=0, Suffix=' st', Callback=function(v) Config.aimMaxDistance=math.floor(v) end})
+S_Auto:AddToggle({Name='Bulwark Only',         Flag='BulwarkOnly', Default=false,     Callback=function(v) Config.bulwarkOnly=v end})
+S_Slots:AddToggle({Name='Primary AutoHit',   Flag='HitPrimary',   Default=true,  Callback=function(v) Config.hitPrimary=v end})
+S_Slots:AddToggle({Name='Secondary AutoHit', Flag='HitSecondary', Default=true,  Callback=function(v) Config.hitSecondary=v end})
+S_Slots:AddToggle({Name='Melee AutoHit',     Flag='HitMelee',     Default=true,  Callback=function(v) Config.hitMelee=v end})
+S_Auto:AddToggle({Name='Auto Hit Bosses',   Flag='HitBosses',    Default=false, Callback=function(v) Config.hitBosses=v end})
+S_Auto:AddToggle({Name='Auto Bulwark Hit',  Flag='HitBulwark',   Default=false, Callback=function(v) Config.hitBulwark=v end})
+S_Head:AddToggle({Name='Head Force', Flag='HeadForce', Default=false, Callback=function(v) Config.headForce=v end})
+
+S_Bring:AddToggle({Name='Bring Zombies', Flag='BringZombies', Default=false, Callback=function(v) Config.bringZombies=v end})
+S_Bring:AddSlider({Name='Distance', Flag='BringDist', Default=-15, Min=-200, Max=-15, Rounding=0, Callback=function(v) Config.bringDistance=v end})
+
+S_Rate:AddToggle({Name='RPM Override (all guns)', Flag='RPMEnabled', Default=false, Callback=function(v) Config.rpmEnabled=v end})
+S_Rate:AddSlider({Name='RPM Multiplier (all guns)', Flag='RPMMult', Default=1, Min=0.5, Max=5, Rounding=2, Callback=function(v) Config.rpmMultiplier=v end})
+local rpmGunNames = GunMods.getWeaponNames()
+local selectedGun = rpmGunNames[1]
+S_Rate:AddDropdown({Name='Gun', Flag='RPMGun', Values=rpmGunNames, Default=selectedGun, Callback=function(v) selectedGun=v end})
+S_Rate:AddSlider({Name='Gun RPM (selected)', Flag='RPMGunVal', Default=600, Min=100, Max=2000, Rounding=0, Suffix=' RPM', Callback=function(v) if selectedGun then Config.rpmPerGun[selectedGun]=math.floor(v) end end})
+S_Rate:AddButton({Name='Clear Gun RPM (selected)', Callback=function() if selectedGun then Config.rpmPerGun[selectedGun]=nil end end})
+S_Melee:AddToggle({Name='Sniper/Pump Speed', Flag='PumpOn', Default=false, Callback=function(v) Config.pumpSpeedOn=v end})
+S_Melee:AddSlider({Name='Pump Speed', Flag='PumpSpeed', Default=1, Min=0.5, Max=2, Rounding=2, Callback=function(v) Config.pumpSpeed=v end})
+S_Melee:AddToggle({Name='Melee Speed', Flag='MeleeOn', Default=false, Callback=function(v) Config.meleeSpeedOn=v end})
+S_Melee:AddSlider({Name='Melee Speed Value', Flag='MeleeSpeed', Default=1, Min=0.5, Max=5, Rounding=2, Callback=function(v) Config.meleeSpeed=v end})
+S_Acc:AddToggle({Name='Fast ADS', Flag='AdsOn', Default=false, Callback=function(v) Config.adsOn=v end})
+S_Acc:AddSlider({Name='ADS Speed Value', Flag='AdsSpeed', Default=1, Min=0.5, Max=5, Rounding=2, Callback=function(v) Config.adsSpeed=v end})
+S_Pierce:AddToggle({Name='Pierce Hits', Flag='PierceOn', Default=false, Callback=function(v) Config.pierceOn=v end})
+S_Pierce:AddSlider({Name='Pierce Count', Flag='PierceCount', Default=3, Min=1, Max=10, Rounding=0, Callback=function(v) Config.pierceCount=math.floor(v) end})
+S_Acc:AddToggle({Name='Zero Spread', Flag='GunNoSpread', Default=false, Callback=function(v) Config.noSpreadOn=v end})
+S_Acc:AddToggle({Name='Zero Visual Recoil', Flag='GunNoVisRecoil', Default=false, Callback=function(v) Config.noVisualRecoilOn=v end})
+
+S_Hitbox:AddToggle({Name='Hitbox Expander', Flag='HitboxExpander', Default=false, Callback=function(v)
+    Config.hitboxExpander=v
+    if not v then
+        for _, tracked in pairs(trackedNPCs) do for _, part in ipairs(tracked.parts) do restoreHitbox(part) end end
+        expandedHitboxes={}
+    else
+        for _, tracked in pairs(trackedNPCs) do for _, part in ipairs(tracked.parts) do expandHitbox(part) end end
+    end
+end})
+S_Hitbox:AddSlider({Name='Hitbox Size', Flag='HitboxSize', Default=6, Min=1, Max=20, Rounding=1, Callback=function(v)
+    Config.hitboxSize=v
+    if Config.hitboxExpander then
+        for _, tracked in pairs(trackedNPCs) do
+            for _, part in ipairs(tracked.parts) do
+                if part and part.Parent then pcall(function() part.Size=Vector3.new(v,v,v) end) end
+            end
+        end
+    end
+end})
+end
+
+-- VISUALS
+local S_Pickup = DrawSection(T_Visuals, 'Pickup ESP', 'left')
+S_Pickup:AddToggle({Name='Objective ESP',   Flag='ObjectiveESP',   Default=false, Callback=function(v) Config.objectiveESP=v end})
+S_Pickup:AddToggle({Name='Ammo ESP',        Flag='AmmoESP',        Default=false, Callback=function(v) Config.ammoESP=v end})
+S_Pickup:AddToggle({Name='Armor ESP',       Flag='ArmorESP',       Default=false, Callback=function(v) Config.armorESP=v end})
+S_Pickup:AddToggle({Name='Medkit ESP',      Flag='MedkitESP',      Default=false, Callback=function(v) Config.medkitESP=v end})
+S_Pickup:AddToggle({Name='Gear ESP',        Flag='GearESP',        Default=false, Callback=function(v) Config.gearESP=v end})
+S_Pickup:AddToggle({Name='Throwable ESP',   Flag='ThrowableESP',   Default=false, Callback=function(v) Config.throwableESP=v end})
+S_Pickup:AddToggle({Name='Money ESP',       Flag='MoneyESP',       Default=false, Callback=function(v) Config.moneyESP=v end})
+S_Pickup:AddToggle({Name='Container ESP',   Flag='ContainerESP',   Default=false, Callback=function(v) Config.containerESP=v end})
+S_Pickup:AddToggle({Name='Interactable ESP', Flag='InteractESP', Default=false, Callback=function(v) Config.interactEspOn=v; pcall(refreshInteractEsp) end})
+S_Pickup:AddToggle({Name='Collectible ESP', Flag='CollectibleESP', Default=false, Callback=function(v)
+    Config.collectibleESP=v
+    if not v then
+        for obj in pairs(highlightObjects) do
+            if obj and obj.Parent and obj:FindFirstChild("ObjectConfig") then RemoveHighlight(obj) end
+        end
+    end
+end})
+
+-- Zombie / Player ESP: nằm ở tab ESP (2 page: Zombie, Player).
+
+-- UTILITY
+local S_Weapons = DrawSection(T_Utility, 'Weapons', 'left')
+S_Weapons:AddToggle({Name='Infinite Ammo', Flag='InfAmmo',   Default=false, Callback=function(v) Config.infiniteAmmo=v end})
+S_Weapons:AddSlider({Name='Ammo Count',    Flag='AmmoCount', Default=300, Min=1, Max=300, Rounding=0, Callback=function(v) Config.customAmmoCount=math.floor(v) end})
+
+local S_Char = DrawSection(T_Utility, 'Character', 'right')
+S_Char:AddToggle({Name='Infinite Stamina',    Flag='InfStamina', Default=false, Callback=function(v) Config.infiniteStamina=v end})
+S_Char:AddToggle({Name='Speed Hack',          Flag='SpeedHack',  Default=false, Callback=function(v) Config.speedHack=v end})
+S_Char:AddSlider({Name='Speed',               Flag='SpeedVal',   Default=24, Min=8, Max=100, Rounding=1, Callback=function(v) Config.speedHackValue=v end})
+S_Char:AddToggle({Name='Auto Reload',         Flag='AutoReload', Default=false, Callback=function(v) Config.autoReload=v end})
+S_Char:AddSlider({Name='Reload Interval (s)', Flag='ReloadInt',  Default=2, Min=0.5, Max=10, Rounding=1, Callback=function(v) Config.autoReloadInterval=v end})
+S_Char:AddToggle({Name='Fast Reload', Flag='ReloadOn', Default=false, Callback=function(v) Config.reloadSpeedOn=v end})
+S_Char:AddSlider({Name='Reload Speed', Flag='ReloadSpeed', Default=1, Min=0.5, Max=2, Rounding=2, Callback=function(v) Config.reloadSpeed=v end})
+S_Char:AddToggle({Name='Run & Gun', Flag='RunGun', Default=false, Callback=function(v) Config.runAndGun=v end})
+S_Char:AddToggle({Name='Jump Power', Flag='JumpOn', Default=false, Callback=function(v) Config.jumpOn=v end})
+S_Char:AddSlider({Name='Jump Power Value', Flag='JumpVal', Default=30, Min=10, Max=120, Rounding=0, Callback=function(v) Config.jumpPower=v end})
+S_Char:AddToggle({Name='Sprint Anywhere', Flag='SprintAnywhere', Default=false, Callback=function(v) Config.sprintAnywhere=v end})
+S_Char:AddToggle({Name='Fullbright',          Flag='Fullbright', Default=false, Callback=function(v) Config.fullbright=v end})
+S_Char:AddToggle({Name='No Fog',              Flag='NoFog',      Default=false, Callback=function(v) Config.nofog=v end})
+
+-- ─── EXTRA UI ─────────────────────────────────────────────────────────────────
+
+local S_Move = DrawSection(T_Utility, 'Movement', 'left')
+S_Move:AddToggle({Name='NoClip', Flag='NoClip', Default=false, Callback=function(v)
+    Config.noClip = v
+    if not v then restoreNoClip() end
+end})
+S_Move:AddToggle({Name='HipHeight',       Flag='HipHeightOn',  Default=false, Callback=function(v) Config.hipHeightOn=v end})
+S_Move:AddSlider({Name='HipHeight Value', Flag='HipHeightVal', Default=2, Min=0, Max=10, Rounding=1, Callback=function(v) Config.hipHeight=v end})
+S_Move:AddToggle({Name='Avoid Zombies',   Flag='AvoidZombies', Default=false, Callback=function(v) Config.avoidZombies=v end})
+S_Move:AddSlider({Name='Avoid Distance',  Flag='AvoidDist',    Default=30, Min=10, Max=100, Rounding=0, Callback=function(v) Config.avoidDistance=v end})
+
+local S_TP = DrawSection(T_Utility, 'Teleport', 'right')
+S_TP:AddButton({Name='Church SafeZone', Callback=function() teleportTo(CHURCH_SAFEZONE_CF) end})
+S_TP:AddButton({Name='Objective Item',  Callback=teleportToObjective})
+S_TP:AddButton({Name='Card Reader', Callback=function() teleportToGameObject("objective_card_reader", CARD_READER_CF) end})
+S_TP:AddButton({Name='Fuse Box', Callback=function() teleportToGameObject("objective_fusebox", FUSE_BOX_CF) end})
+S_TP:AddButton({Name='Flare', Callback=function() teleportToGameObject("objective_flare", nil) end})
+local initialPlayers = getOtherPlayerNames()
+selectedPlayer = initialPlayers[1]
+local tpPlayerDropdown = S_TP:AddDropdown({Name='Player', Flag='TPPlayer', Values=initialPlayers, Default=selectedPlayer, Callback=function(v) selectedPlayer = v end})
+S_TP:AddButton({Name='Refresh Players', Callback=function()
+    if tpPlayerDropdown and tpPlayerDropdown.Refresh then
+        tpPlayerDropdown:Refresh(getOtherPlayerNames(), true, true)
+    else
+        notify("dropdown does not support refresh")
+    end
+end})
+S_TP:AddButton({Name='Teleport To Player', Callback=teleportToSelectedPlayer})
+S_TP:AddToggle({Name='Church Farm (AutoHit)', Flag='ChurchFarm', Default=false, Callback=function(v) setChurchFarm(v) end})
+S_TP:AddToggle({Name='All Maps SafeZone',     Flag='SkyZone',    Default=false, Callback=function(v) setSkyZone(v) end})
+S_TP:AddButton({Name='Fuse Manually', Callback=function() teleportToMissionItem("item_fuse") end})
+S_TP:AddButton({Name='Elevator Control', Callback=function() teleportToGameObject("elevator_control_modern_simple", nil) end})
+S_TP:AddButton({Name='Elevator Cabin', Callback=function() teleportToGameObject("elevator_cabin_modern", nil) end})
+
+local S_Misc = DrawSection(T_Utility, 'Misc', 'right')
+S_Misc:AddToggle({Name='Anti AFK',  Flag='AntiAFK',  Default=false, Callback=function(v) Config.antiAFK=v end})
+S_Misc:AddToggle({Name='Anti Kick', Flag='AntiKick', Default=false, Callback=function(v) Config.antiKick=v end})
+S_Misc:AddToggle({Name='FPS Cap',   Flag='FPSCapOn', Default=false, Callback=function(v)
+    Config.fpsCapOn = v
+    applyFpsCap()
+end})
+S_Misc:AddSlider({Name='FPS Cap Limit', Flag='FPSCapVal', Default=60, Min=10, Max=240, Rounding=0, Callback=function(v)
+    Config.fpsCap = math.floor(v)
+    if Config.fpsCapOn then applyFpsCap() end
+end})
+S_Misc:AddToggle({Name='FPS Booster (Potato)', Flag='FPSBooster', Default=false, Callback=function(v)
+    Config.fpsBooster = v
+    setBooster(v)
+end})
+S_Misc:AddButton({Name='Server Hop',    Callback=serverHop})
+S_Misc:AddButton({Name='Rejoin Server', Callback=rejoinServer})
+S_Misc:AddToggle({Name='FPS Booster V2', Flag='FPSBoosterV2', Default=false, Callback=function(v) setBoosterV2(v) end})
+S_Misc:AddToggle({Name='Auto Respawn', Flag='AutoRespawn', Default=false, Callback=function(v) Config.autoRespawn=v end})
+S_Misc:AddToggle({Name='Auto Ability', Flag='AutoAbility', Default=false, Callback=function(v) Config.autoAbility=v end})
+
+local S_Skin = DrawSection(T_Visuals, 'Weapon Skin', 'right')
+S_Skin:AddToggle({Name='Primary',   Flag='SkinPrimary',   Default=false, Callback=function(v) skinPick.primary = v end})
+S_Skin:AddToggle({Name='Secondary', Flag='SkinSecondary', Default=false, Callback=function(v) skinPick.secondary = v end})
+S_Skin:AddToggle({Name='Melee',     Flag='SkinMelee',     Default=false, Callback=function(v) skinPick.melee = v end})
+S_Skin:AddDropdown({Name='Skin', Flag='SkinName', Values=SKIN_NAMES, Default=skinChoice, Callback=function(v) skinChoice = v end})
+S_Skin:AddButton({Name='Change Skin', Callback=applySkin})
+-- UI SETTINGS
+local MenuGroup = T_Settings:CreateGroupbox({ Name = 'Menu', Side = 'Left' })
+MenuGroup:CreateKeybind({
+    Name = 'Toggle UI',
+    CurrentKeybind = 'RightControl',
+    OnChanged = function(Key) Window:SetKeybind(Key) end,
+})
+MenuGroup:CreateButton({
+    Name = 'Unload',
+    Icon = 'power',
+    Callback = function()
+        Library:Confirm({
+            Title = 'Unload script?',
+            ConfirmText = 'Unload',
+            Callback = function() Window:Destroy() end,
+        })
+    end,
+})
+local okBuild, errBuild = pcall(function() buildESPTab(T_ESP) end)
+if not okBuild then warn('[Tokai] could not build the ESP tab: ' .. tostring(errBuild)) end
+local okSettings, errSettings = pcall(function()
+    T_Settings:CreateConfigManager({ Name = 'Configs', Side = 'Left' })
+    T_Settings:CreateThemeManager({ Name = 'Themes', Side = 'Right' })
+end)
+if not okSettings then warn('[Tokai] could not create the config/theme manager: ' .. tostring(errSettings)) end
+pcall(function() Window:LoadAutoload() end)
+
+Window:OnUnload(function()
+    pcall(function() if Library.ESP then Library.ESP:Clear() end end)
+    untrackAllNPCs()
+    for obj, conn in pairs(trackedPickups) do
+        pcall(function() conn:Disconnect() end); RemoveHighlight(obj)
+    end
+    trackedPickups = {}
+    pcall(function() fovCircle:Remove() end)
+    pcall(function() if crosshairGui then crosshairGui:Destroy() end end)
+    pcall(function() afkConn:Disconnect() end)
+    pcall(function() avoidConn:Disconnect() end)
+    pcall(function() noclipConn:Disconnect() end)
+    Config.noClip = false
+    restoreNoClip()
+    Config.avoidZombies = false
+    Config.hipHeightOn = false
+    if setfpscap then Config.fpsCapOn = false; applyFpsCap() end
+    setBooster(false)
+    Config.autoRespawn = false
+    Config.autoAbility = false
+    setSkyZone(false)
+    setChurchFarm(false)
+    setBoosterV2(false)
+    if bringConn then pcall(function() bringConn:Disconnect() end) end
+    Config.bringZombies = false
+    Config.headForce = false
+    Config.rpmEnabled = false
+    Config.pumpSpeedOn = false
+    Config.reloadSpeedOn = false
+    Config.infiniteAmmo = false
+    Config.runAndGun = false
+    Config.sprintAnywhere = false
+    Config.jumpOn = false
+    Config.interactEspOn = false
+    pcall(applyCharFlags)
+    pcall(refreshInteractEsp)
+    pcall(GunMods.applyCharStats)
+    Config.meleeSpeedOn = false
+    Config.adsOn = false
+    Config.pierceOn = false
+    Config.noSpreadOn = false
+    Config.noVisualRecoilOn = false
+    Library.Unloaded = true
+end)
