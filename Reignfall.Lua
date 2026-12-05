@@ -26,6 +26,8 @@ local originalBrightness = Lighting.Brightness
 -- ─── CONFIG ───────────────────────────────────────────────────────────────────
 
 local Config = {
+    npcTypeOn = {},
+    strictLineCheck = true,
     -- Combat
     raycasting        = false,
     autoHit           = false,
@@ -721,7 +723,7 @@ local function syncZombieESP()
     local container = ESPZ.Enabled and getEnemyContainer() or nil
     if container then
         for _, npc in ipairs(container:GetChildren()) do
-            if npc:IsA('Model') and not Players:GetPlayerFromCharacter(npc) then
+            if npc:IsA('Model') and not Players:GetPlayerFromCharacter(npc) and Config.npcTypeOn[npc.Name] ~= false then
                 local hum = npc:FindFirstChildOfClass('Humanoid')
                 if hum and hum.Health > 0 then
                     alive[npc] = true
@@ -821,6 +823,16 @@ buildESPTab = function(tab)
     local pPage = tab:CreateSubTab({ Name = 'Player' })
     local zGroups, pGroups = {}, {}
     for _, s in ipairs(ZOMBIE_SPEC) do specToElement(zPage, zGroups, s, ESPZ, false) end
+    local ztypes = zPage:CreateGroupbox({ Name = 'Zombie Types', Side = 'Right' })
+    for _, t in ipairs({
+        { 'infected_husk', 'Husk' }, { 'infected_husk_armored', 'Armored Husk' },
+        { 'infected_viral', 'Viral' }, { 'infected_bloater', 'Bloater' },
+        { 'infected_leaper', 'Leaper' }, { 'infected_bulwark', 'Bulwark' },
+    }) do
+        ztypes:CreateToggle({ Name = t[2], Flag = 'ZType_' .. t[1],
+            CurrentValue = Config.npcTypeOn[t[1]] ~= false,
+            Callback = function(v) Config.npcTypeOn[t[1]] = v and true or false; applyZombieESP() end })
+    end
     for _, s in ipairs(PLAYER_SPEC) do specToElement(pPage, pGroups, s, ESPP, true) end
 
     local pre = pPage:CreateGroupbox({ Name = 'Preset', Side = 'Right' })
@@ -1073,12 +1085,38 @@ RunService.Heartbeat:Connect(function()
     end
 end)
 
--- ─── HEAD FORCE: route hits to the head weak point, or to Head ───────────────
--- A weak point is an invisible part with a WeakpointProperties child (ignores_armor, damage_multiplier, instakill).
--- A hit that already lands on a weak point is kept as it is. Any other hit on a target is sent to the weak point
--- nearest the head when there is one, otherwise to the Head part. Plain Head skips the weak point and its
--- ignores_armor, so an armored target absorbs the damage and does not die.
+-- ─── LINE CHECK + HEAD FORCE ──────────────────────────────────────────────────
+-- The server RegisterHit (current build) raycasts from the attacker's Head to the hit part and drops the whole call
+-- when the ray does not reach the target. Every part sent from here must pass that check on the client first.
+-- Strict line check (Config.strictLineCheck, on by default): the ray must also reach the part without hitting a wall
+-- or another NPC. Turn it off if auto hit does nothing in a crowd; turn it on if the server blocks shots through cover.
 local HEAD_WEAKPOINT_RANGE = 3
+
+local RAY = {}
+RAY.target = RaycastParams.new()
+RAY.target.CollisionGroup = "raycast_weapons"
+RAY.target.IgnoreWater = true
+RAY.target.FilterType = Enum.RaycastFilterType.Include
+RAY.world = RaycastParams.new()
+RAY.world.CollisionGroup = "raycast_weapons"
+RAY.world.IgnoreWater = true
+RAY.world.FilterType = Enum.RaycastFilterType.Exclude
+
+local function serverCastOk(npc, part)
+    local char = lp.Character
+    local head = char and char:FindFirstChild("Head")
+    if not (head and part and part:IsA("BasePart") and part:IsDescendantOf(npc)) then return false end
+    local delta = part.Position - head.Position
+    if delta.Magnitude < 0.05 then return true end
+    local dir = delta.Unit * 1000
+    RAY.target.FilterDescendantsInstances = { npc }
+    local a = workspace:Raycast(head.Position, dir, RAY.target)
+    if not a or not (a.Instance.Name == "BreakableGlass" or a.Instance:IsDescendantOf(npc)) then return false end
+    if not Config.strictLineCheck then return true end
+    RAY.world.FilterDescendantsInstances = { char }
+    local b = workspace:Raycast(head.Position, dir, RAY.world)
+    return b ~= nil and (b.Instance.Name == "BreakableGlass" or b.Instance:IsDescendantOf(npc))
+end
 
 local function findHeadWeakpoint(npc, head)
     local best, bestDist = nil, HEAD_WEAKPOINT_RANGE
@@ -1091,21 +1129,49 @@ local function findHeadWeakpoint(npc, head)
     return best
 end
 
+-- First part of a target that passes the line check. Weak points come first: they ignore armor.
+local function pickHitPart(npc)
+    local cands = {}
+    for _, d in ipairs(npc:GetDescendants()) do
+        if d:IsA("BasePart") and d:FindFirstChild("WeakpointProperties") then table.insert(cands, d) end
+    end
+    for _, name in ipairs({ "Head", "UpperTorso", "Torso", "HumanoidRootPart" }) do
+        local p = npc:FindFirstChild(name)
+        if p and p:IsA("BasePart") then table.insert(cands, p) end
+    end
+    for _, p in ipairs(cands) do
+        if serverCastOk(npc, p) then return p end
+    end
+    return nil
+end
+
+-- Head Force: every target in the call gets its head weak point, else its Head, else the part that was really hit.
+-- Parts that already are weak points stay as they are.
 local function applyHeadForce(hits)
     if type(hits) ~= "table" then return end
     local myChar = lp.Character
+    local chosen = {}
     for _, entry in ipairs(hits) do
-        local target = type(entry) == "table" and entry.target
+        local target  = type(entry) == "table" and entry.target
         local current = type(entry) == "table" and entry.part
-        if typeof(target) == "Instance" and target ~= myChar
-            and typeof(current) == "Instance" and not current:FindFirstChild("WeakpointProperties") then
-            local head = target:FindFirstChild("Head")
-            if head and head:IsA("BasePart") then
-                local newPart = findHeadWeakpoint(target, head) or head
-                entry.part = newPart
-                if type(entry.cast_results) == "table" then
-                    entry.cast_results.part = newPart
+        if typeof(target) == "Instance" and target ~= myChar and typeof(current) == "Instance"
+            and not current:FindFirstChild("WeakpointProperties") then
+            if chosen[target] == nil then
+                local pick = current
+                local head = target:FindFirstChild("Head")
+                if head and head:IsA("BasePart") then
+                    local wp = findHeadWeakpoint(target, head)
+                    if wp and serverCastOk(target, wp) then
+                        pick = wp
+                    elseif serverCastOk(target, head) then
+                        pick = head
+                    end
                 end
+                chosen[target] = pick
+            end
+            entry.part = chosen[target]
+            if type(entry.cast_results) == "table" then
+                entry.cast_results.part = chosen[target]
             end
         end
     end
@@ -1148,7 +1214,9 @@ oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
     return oldNamecall(self, ...)
 end))
 
--- ─── AUTO HIT (ngân sách fired_valid của tool; melee không tốn; lọc target bằng CanSourceAttackTarget của game) ─
+-- ─── AUTO HIT ─────────────────────────────────────────────────────────────────
+-- Budget = fired_valid of the tool; melee is free. Only parts that pass the line check are sent: the server drops
+-- the whole RegisterHit call when one target fails it.
 
 local HIT_SLOTS = {"primary", "secondary", "melee"}
 
@@ -1160,7 +1228,7 @@ local function getNamedFolder(...)
     return node
 end
 
--- CanSourceAttackTarget nằm trong ReplicatedStorage nên client require được; đây là đúng hàm server dùng để nhận hit
+-- CanSourceAttackTarget is in ReplicatedStorage, so the client can require it. It is the server's own check.
 local canAttackFn = nil
 local function getCanAttack()
     if canAttackFn == nil then
@@ -1184,7 +1252,7 @@ local function getSlotHitEvent(tool)
     return nil
 end
 
--- fired_valid: số lần RegisterHit server còn nhận cho tool này (mỗi lần gọi trừ 1, ReloadAmmo cộng lại)
+-- fired_valid: RegisterHit calls the server still accepts for this tool (each call -1, ReloadAmmo adds back)
 local function getBudget(tool)
     local vals = tool and tool:FindFirstChild("Values")
     local fv   = vals and vals:FindFirstChild("fired_valid")
@@ -1202,28 +1270,35 @@ local function kickReload(tool)
     if rl and rl:IsA("RemoteEvent") then pcall(function() rl:FireServer(false) end) end
 end
 
-local function getHitPart(npc)
-    return npc:FindFirstChild("Head") or npc:FindFirstChild("Torso") or npc:FindFirstChild("HumanoidRootPart")
-end
-
 local function isAliveNPC(npc)
     local hum = npc:FindFirstChildOfClass("Humanoid")
     return hum ~= nil and hum.Health > 0
 end
 
--- đúng điều kiện server RegisterHit kiểm tra: có PrimaryPart + CanSourceAttackTarget(attacker, target, true, false)
+-- Same conditions the server checks: PrimaryPart and CanSourceAttackTarget(attacker, target, true)
 local function isValidTarget(npc)
     if not npc:IsA("Model") or npc.PrimaryPart == nil then return false end
     if not isAliveNPC(npc) then return false end
     local fn = getCanAttack()
     if fn then
-        local ok, res = pcall(fn, lp.Character, npc, true, false)
+        local ok, res = pcall(fn, lp.Character, npc, true)
         if not (ok and res) then return false end
     end
     return true
 end
 
--- cast_results khớp GetRaycastInfoTableFromRaycastResults của game: {part, pos, normal, material, distance}
+-- The line check is a raycast, so the chosen part is kept for a short time per target
+local hitPartCache = {}
+local function getAutoHitPart(npc)
+    local now = os.clock()
+    local rec = hitPartCache[npc]
+    if rec and now - rec.t < 0.25 and rec.part and rec.part.Parent then return rec.part end
+    local part = pickHitPart(npc)
+    hitPartCache[npc] = { part = part, t = now }
+    return part
+end
+
+-- cast_results matches GetRaycastInfoTableFromRaycastResults: {part, pos, normal, material, distance}
 local function buildCastResults(part)
     local cam    = workspace.CurrentCamera
     local origin = cam and cam.CFrame.Position or part.Position
@@ -1243,9 +1318,10 @@ end
 local function collectHitTargets(wantZombies, wantBosses, wantBulwark)
     local out = {}
     local function add(npc, kind)
+        if Config.npcTypeOn[npc.Name] == false then return end
         if not isValidTarget(npc) then return end
-        local part = getHitPart(npc)
-        if part then table.insert(out, {model = npc, part = part, kind = kind}) end
+        local part = getAutoHitPart(npc)
+        if part then table.insert(out, { model = npc, part = part, kind = kind }) end
     end
 
     if wantZombies or wantBulwark then
@@ -1262,7 +1338,7 @@ local function collectHitTargets(wantZombies, wantBosses, wantBulwark)
     end
 
     if wantZombies then
-        local ragdolls = getNamedFolder("Game", "Spawned", "Ragdolls")
+        local ragdolls = getNamedFolder("Game", "Spawned", "Ragdolls") or getNamedFolder("Game", "Current", "Spawned", "Ragdolls")
         local corpses  = getNamedFolder("Game", "Current", "Scene", "Map", "Corpses")
         if ragdolls then
             for _, npc in ipairs(ragdolls:GetChildren()) do add(npc, "zombie") end
@@ -1287,7 +1363,7 @@ local function fireHits(targets)
     local char = lp.Character
     if not char then return end
 
-    -- mỗi slot đang bật + có tool + có budget thì thành một "kênh" bắn
+    -- each enabled slot with a tool and budget is one "channel"
     local channels = {}
     for _, slotName in ipairs(HIT_SLOTS) do
         local enabled = (slotName == "primary" and Config.hitPrimary)
@@ -1302,7 +1378,7 @@ local function fireHits(targets)
                 if budget < 1 then
                     kickReload(tool)
                 else
-                    table.insert(channels, {event = event, isMelee = isMelee, remaining = budget})
+                    table.insert(channels, { event = event, isMelee = isMelee, remaining = budget })
                 end
             end
         end
@@ -1311,25 +1387,30 @@ local function fireHits(targets)
 
     local normalHits, bulwarkHits = {}, {}
     for _, t in ipairs(targets) do
-        local cast = buildCastResults(t.part)
-        if cast.distance <= Config.autoHitRange then
-            local entry = {
-                cast_results = cast,
-                part         = t.part,
-                amount       = 1,
-                is_friendly  = false,
-                target       = t.model,
-            }
-            if t.kind == "bulwark" then
-                table.insert(bulwarkHits, entry)
-            else
-                table.insert(normalHits, entry)
+        -- re-check at send time: a cached part may no longer pass
+        local part = t.part
+        if not serverCastOk(t.model, part) then part = pickHitPart(t.model) end
+        if part then
+            local cast = buildCastResults(part)
+            if cast.distance <= Config.autoHitRange then
+                local entry = {
+                    cast_results = cast,
+                    part         = part,
+                    amount       = 1,
+                    is_friendly  = false,
+                    target       = t.model,
+                }
+                if t.kind == "bulwark" then
+                    table.insert(bulwarkHits, entry)
+                else
+                    table.insert(normalHits, entry)
+                end
             end
         end
     end
 
     for _, ch in ipairs(channels) do
-        -- một lần gọi RegisterHit = một lần trừ budget, nên gom tất cả target vào một lần gọi
+        -- one RegisterHit call = one budget point, so every normal target goes into one call
         if #normalHits > 0 and ch.remaining >= 1 then
             ch.remaining = ch.remaining - 1
             pcall(function()
@@ -1342,19 +1423,30 @@ local function fireHits(targets)
         end
         for _, entry in ipairs(bulwarkHits) do
             if ch.remaining < 1 then break end
-            ch.remaining = ch.remaining - 1
             local root    = char:FindFirstChild("HumanoidRootPart")
             local backPos = getBulwarkBackPosition(entry.target)
             if root and backPos then
                 local original = root.CFrame
                 pcall(function() root.CFrame = CFrame.new(backPos, entry.part.Position) end)
-                pcall(function()
-                    if ch.isMelee then
-                        ch.event:FireServer({entry}, {}, nil, true, false)
-                    else
-                        ch.event:FireServer({entry}, {})
-                    end
-                end)
+                -- the line check depends on where we stand now, so pick the part again from the new spot
+                local part = pickHitPart(entry.target)
+                if part then
+                    ch.remaining = ch.remaining - 1
+                    local hit = {
+                        cast_results = buildCastResults(part),
+                        part         = part,
+                        amount       = 1,
+                        is_friendly  = false,
+                        target       = entry.target,
+                    }
+                    pcall(function()
+                        if ch.isMelee then
+                            ch.event:FireServer({ hit }, {}, nil, true, false)
+                        else
+                            ch.event:FireServer({ hit }, {})
+                        end
+                    end)
+                end
                 pcall(function() root.CFrame = original end)
             end
         end
@@ -1374,6 +1466,7 @@ task.spawn(function()
         end
     end
 end)
+
 
 -- ─── INFINITE AMMO & STAMINA ──────────────────────────────────────────────────
 
@@ -2284,6 +2377,17 @@ S_Hitbox:AddSlider({Name='Hitbox Size', Flag='HitboxSize', Default=6, Min=1, Max
         end
     end
 end})
+    local S_Types = DrawSection(CombatAuto, 'Target Types', 'right')
+    for _, t in ipairs({
+        { 'infected_husk', 'Husk' }, { 'infected_husk_armored', 'Armored Husk' },
+        { 'infected_viral', 'Viral' }, { 'infected_bloater', 'Bloater' },
+        { 'infected_leaper', 'Leaper' }, { 'infected_bulwark', 'Bulwark' },
+    }) do
+        S_Types:AddToggle({ Name = t[2], Flag = 'HitType_' .. t[1], Default = true,
+            Callback = function(v) Config.npcTypeOn[t[1]] = v and true or false end })
+    end
+    S_Auto:AddToggle({ Name = 'Strict line check', Flag = 'StrictLine', Default = true,
+        Callback = function(v) Config.strictLineCheck = v and true or false end })
 end
 
 -- VISUALS
@@ -2343,9 +2447,6 @@ S_Move:AddSlider({Name='Avoid Distance',  Flag='AvoidDist',    Default=30, Min=1
 local S_TP = DrawSection(T_Utility, 'Teleport', 'right')
 S_TP:AddButton({Name='Church SafeZone', Callback=function() teleportTo(CHURCH_SAFEZONE_CF) end})
 S_TP:AddButton({Name='Objective Item',  Callback=teleportToObjective})
-S_TP:AddButton({Name='Card Reader', Callback=function() teleportToGameObject("objective_card_reader", CARD_READER_CF) end})
-S_TP:AddButton({Name='Fuse Box', Callback=function() teleportToGameObject("objective_fusebox", FUSE_BOX_CF) end})
-S_TP:AddButton({Name='Flare', Callback=function() teleportToGameObject("objective_flare", nil) end})
 local initialPlayers = getOtherPlayerNames()
 selectedPlayer = initialPlayers[1]
 local tpPlayerDropdown = S_TP:AddDropdown({Name='Player', Flag='TPPlayer', Values=initialPlayers, Default=selectedPlayer, Callback=function(v) selectedPlayer = v end})
@@ -2360,8 +2461,6 @@ S_TP:AddButton({Name='Teleport To Player', Callback=teleportToSelectedPlayer})
 S_TP:AddToggle({Name='Church Farm (AutoHit)', Flag='ChurchFarm', Default=false, Callback=function(v) setChurchFarm(v) end})
 S_TP:AddToggle({Name='All Maps SafeZone',     Flag='SkyZone',    Default=false, Callback=function(v) setSkyZone(v) end})
 S_TP:AddButton({Name='Fuse Manually', Callback=function() teleportToMissionItem("item_fuse") end})
-S_TP:AddButton({Name='Elevator Control', Callback=function() teleportToGameObject("elevator_control_modern_simple", nil) end})
-S_TP:AddButton({Name='Elevator Cabin', Callback=function() teleportToGameObject("elevator_cabin_modern", nil) end})
 
 local S_Misc = DrawSection(T_Utility, 'Misc', 'right')
 S_Misc:AddToggle({Name='Anti AFK',  Flag='AntiAFK',  Default=false, Callback=function(v) Config.antiAFK=v end})
