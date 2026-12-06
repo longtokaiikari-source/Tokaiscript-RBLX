@@ -462,6 +462,9 @@ local PICKUP_CONFIG = {
     pickup_throwable      = {key="throwableESP", color=Color3.fromRGB(180,0,255)},
     pickup_money          = {key="moneyESP",     color=Color3.fromRGB(50,255,100)},
     container_            = {key="containerESP",  color=Color3.fromRGB(255,140,0), prefix=true},
+    interactive_collectible  = {key="collectibleESP", color=Color3.fromRGB(255,215,0)},
+    interactive_present_xmas = {key="collectibleESP", color=Color3.fromRGB(255,215,0)},
+    interactive_snowpile     = {key="collectibleESP", color=Color3.fromRGB(255,215,0)},
 }
 
 local function resolvePickup(name)
@@ -499,17 +502,6 @@ local function UpdatePickupESP()
         local cfg = resolvePickup(obj.Name)
         if cfg and Config[cfg.key] and not highlightObjects[obj] then
             AddHighlight(obj, cfg.color, 0.3); trackPickup(obj)
-        end
-    end
-    if Config.collectibleESP then
-        local collectibleFolder = gameObjects:FindFirstChild("collectible")
-        if collectibleFolder then
-            for _, obj in ipairs(collectibleFolder:GetChildren()) do
-                if obj:IsA("Model") and not highlightObjects[obj] then
-                    AddHighlight(obj, Color3.fromRGB(255, 215, 0), 0.3)
-                    trackPickup(obj)
-                end
-            end
         end
     end
 end
@@ -1468,6 +1460,107 @@ task.spawn(function()
 end)
 
 
+-- ─── HIT PROBE (debug) ────────────────────────────────────────────────────────
+-- Fires one hit at each part of the nearest zombie and prints what changed on it (health, armor, any number value).
+-- Auto hit and Head Force are paused while it runs. Output goes to the console as [probe] lines.
+local runHitProbe
+do
+    local probeRunning = false
+
+    local function snapshotNumbers(npc)
+        local out = {}
+        local hum = npc:FindFirstChildOfClass("Humanoid")
+        if hum then out["Humanoid.Health"] = hum.Health end
+        for _, d in ipairs(npc:GetDescendants()) do
+            if d:IsA("NumberValue") or d:IsA("IntValue") then
+                out[d:GetFullName()] = d.Value
+            end
+        end
+        return out
+    end
+
+    local function diffNumbers(a, b)
+        local lines = {}
+        for k, v in pairs(b) do
+            local old = a[k]
+            if old ~= nil and old ~= v then
+                table.insert(lines, string.format("%s %s->%s", k, tostring(old), tostring(v)))
+            end
+        end
+        if #lines == 0 then return "no change" end
+        return table.concat(lines, " | ")
+    end
+
+    runHitProbe = function()
+        if probeRunning then return end
+        probeRunning = true
+        local saved = {
+            autoHit = Config.autoHit, churchFarm = Config.churchFarm, headForce = Config.headForce,
+            hitBulwark = Config.hitBulwark, hitBosses = Config.hitBosses,
+        }
+        Config.autoHit, Config.churchFarm, Config.headForce = false, false, false
+        Config.hitBulwark, Config.hitBosses = false, false
+        task.wait(0.3)
+        local ok, err = pcall(function()
+            local char = lp.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            local tool = getSlotTool("primary")
+            local event = getSlotHitEvent(tool)
+            if not (root and event) then
+                notify("probe: hold a primary weapon first")
+                return
+            end
+            local enemies = getNamedFolder("Game", "Current", "Spawned", "NPCs", "enemies")
+            local best, bestDist = nil, 120
+            for _, npc in ipairs(enemies and enemies:GetChildren() or {}) do
+                if npc:IsA("Model") and npc.PrimaryPart and isAliveNPC(npc) then
+                    local d = (npc.PrimaryPart.Position - root.Position).Magnitude
+                    if d < bestDist then best, bestDist = npc, d end
+                end
+            end
+            if not best then
+                notify("probe: no zombie within 120 studs")
+                return
+            end
+            print(string.format("[probe] target %s at %d studs", best.Name, math.floor(bestDist)))
+            for _, partName in ipairs({ "Head", "UpperTorso", "Torso", "HumanoidRootPart" }) do
+                local p = best:FindFirstChild(partName)
+                if p and p:IsA("BasePart") and isAliveNPC(best) then
+                    if (getBudget(tool) or 0) < 1 then
+                        kickReload(tool)
+                        task.wait(1)
+                    end
+                    local saveStrict = Config.strictLineCheck
+                    Config.strictLineCheck = false
+                    local aOnly = serverCastOk(best, p)
+                    Config.strictLineCheck = true
+                    local strict = serverCastOk(best, p)
+                    Config.strictLineCheck = saveStrict
+                    local before = snapshotNumbers(best)
+                    pcall(function()
+                        event:FireServer({ {
+                            target      = best,
+                            part        = p,
+                            cast_results = buildCastResults(p),
+                            amount      = 1,
+                            is_friendly = false,
+                        } }, {})
+                    end)
+                    task.wait(0.45)
+                    local after = snapshotNumbers(best)
+                    print(string.format("[probe] %-16s line A=%s A+B=%s | %s",
+                        partName, tostring(aOnly), tostring(strict), diffNumbers(before, after)))
+                end
+            end
+        end)
+        if not ok then warn("[probe] " .. tostring(err)) end
+        Config.autoHit, Config.churchFarm, Config.headForce = saved.autoHit, saved.churchFarm, saved.headForce
+        Config.hitBulwark, Config.hitBosses = saved.hitBulwark, saved.hitBosses
+        probeRunning = false
+    end
+end
+
+
 -- ─── INFINITE AMMO & STAMINA ──────────────────────────────────────────────────
 
 task.spawn(function()
@@ -1815,7 +1908,23 @@ end
 
 -- ─── WEAPON SKIN (client-side: đổi StringValue SkinName của tool đang cầm) ────
 
-local SKIN_NAMES = { "abyss","alpha","batscare","benjamins","binded","black_ties","blank_slate","bronze_lining","camo_arctic","camo_desert","camo_woodland","clawmarks","cloaked","competitor","corrosion","cut_amber","cut_amethyst","cut_diamond","cut_emerald","cut_heliodor","cut_ruby","cut_sapphire","cut_topaz","deceazed","desert_pixels","digital_red","disease","dominator","dust storm","equinox","fighter_stripes","foggy_blue","funder_gold","gemmy","glassy_skies","gold","green_zone","greenland","grotesque","hand","heat","hellstorm","impact","infection","killer_princess","kintsugi_ash","kintsugi_charred","kovrovkan_green","legacy","limbo","loam","markdown","molded","molten","morbius","nebula","nitro","nostalic","old_brown","plague","platinum","plazma","plum","post_world","power_drill","predator","primal","redwood","retro","retrowaves","rusted","scarlet","shade","shadows","shards","shelled","shore","skin_sections","spectral","spray_mudskip","spray_savanna","stalker","storm","swapper","teutonic","trivasty","urgent","vemius","war_marks","warmup","winterstorm","woody","xmas_1","zebra" }
+local SKIN_NAMES = {
+    "abyss", "acidwash", "alpha", "batscare", "benjamins", "binded", "black_ties", "blank_slate",
+    "bronze_lining", "camo_arctic", "camo_blueberry", "camo_cow_1", "camo_cow_2", "camo_desert", "camo_drybush", "camo_hungry",
+    "camo_shelled", "camo_tigertank", "camo_turtle", "camo_viper", "camo_woodland", "cherry", "clawmarks", "cloaked",
+    "competitor", "corrosion", "cut_amber", "cut_amethyst", "cut_diamond", "cut_emerald", "cut_heliodor", "cut_ruby",
+    "cut_sapphire", "cut_topaz", "damascus", "deceazed", "desert_pixels", "digital_red", "disease", "dominator",
+    "dust_storm", "equinox", "event_giftwrap", "event_hollyflake", "fighter_stripes", "foggy_blue", "foliage", "funder_gold",
+    "gemmy", "glassy_skies", "gold", "green_zone", "greenland", "grotesque", "hand", "heat",
+    "hellstorm", "impact", "industrial_brass", "industrial_bronze", "industrial_copper", "industrial_nickel", "infection", "killer_princess",
+    "kinetic", "kintsugi_ash", "kintsugi_charred", "knight", "kovrovkan_green", "legacy", "limbo", "loam",
+    "markdown", "molded", "molten", "morbius", "nebula", "nitro", "nostalic", "old_brown",
+    "pearlescent", "plague", "platinum", "plazma", "plum", "post_world", "power_drill", "predator",
+    "primal", "redwood", "retro", "retrowaves", "rusted", "scarlet", "shade", "shadows",
+    "shards", "shore", "skin_sections", "spectral", "spray_mudskipper", "spray_savanna", "stalker", "storm",
+    "sundown", "swapper", "teutonic", "torched", "trivasty", "urgent", "vemius", "war_marks",
+    "warmup", "winterstorm", "woody",
+}
 local skinPick   = {primary = false, secondary = false, melee = false}
 local skinChoice = SKIN_NAMES[1]
 
@@ -2388,6 +2497,7 @@ end})
     end
     S_Auto:AddToggle({ Name = 'Strict line check', Flag = 'StrictLine', Default = true,
         Callback = function(v) Config.strictLineCheck = v and true or false end })
+    S_Head:AddButton({ Name = 'Probe hit parts (console)', Callback = function() task.spawn(runHitProbe) end })
 end
 
 -- VISUALS
