@@ -27,6 +27,8 @@ local originalBrightness = Lighting.Brightness
 
 local Config = {
     warned = {},
+    hitMonitor = false,
+    sendingSource = "game",
     npcTypeOn = {},
     strictLineCheck = true,
     -- Combat
@@ -155,6 +157,62 @@ local function warnOnce(key, err)
     if Config.warned[key] then return end
     Config.warned[key] = true
     warn("[Tokai] " .. key .. " error: " .. tostring(err))
+end
+
+-- ─── hit monitor: reads a target's health and values around a RegisterHit call, changes nothing ──
+local beginWatch, endWatch
+do
+    local function snapshotTarget(npc)
+        local out = {}
+        local hum = npc:FindFirstChildOfClass("Humanoid")
+        if hum then
+            out["Humanoid.Health"] = hum.Health
+            out["Humanoid.MaxHealth"] = hum.MaxHealth
+        end
+        for name, value in pairs(npc:GetAttributes()) do
+            if type(value) == "number" then out["attr." .. name] = value end
+        end
+        for _, d in ipairs(npc:GetDescendants()) do
+            if d:IsA("NumberValue") or d:IsA("IntValue") then
+                out[d:GetFullName()] = d.Value
+            end
+        end
+        return out
+    end
+
+    local function diffSnapshot(a, b)
+        local lines = {}
+        for k, v in pairs(b) do
+            local old = a[k]
+            if old ~= nil and old ~= v then
+                table.insert(lines, string.format("%s %s->%s", k, tostring(old), tostring(v)))
+            end
+        end
+        if #lines == 0 then return "no change" end
+        return table.concat(lines, " | ")
+    end
+
+    beginWatch = function(hits, source)
+        if type(hits) ~= "table" then return nil end
+        local items, seen = {}, {}
+        for _, entry in ipairs(hits) do
+            local target = type(entry) == "table" and entry.target
+            if typeof(target) == "Instance" and target:IsA("Model") and not seen[target] and #items < 3 then
+                seen[target] = true
+                local part = (type(entry.part) == "userdata" and entry.part.Name) or "?"
+                table.insert(items, { target = target, part = part, before = snapshotTarget(target) })
+            end
+        end
+        if #items == 0 then return nil end
+        return { source = source, items = items }
+    end
+
+    endWatch = function(watch)
+        for _, item in ipairs(watch.items) do
+            local after = snapshotTarget(item.target)
+            print(string.format("[monitor] %s | %s part=%s | %s", watch.source, item.target.Name, item.part, diffSnapshot(item.before, after)))
+        end
+    end
 end
 
 -- skin ids come from the game's own skin folder; anything else is refused before it can break the viewmodel
@@ -361,12 +419,18 @@ local function AddHighlight(obj, color, transparency)
     if not obj or not obj.Parent or highlightObjects[obj] then return end
     local esp
     if Library.ESP then
+        -- object highlights are drawn only while the library's Highlighters switch is on
+        Library.ESP.GlobalConfig.Highlighters = true
         local ok, res = pcall(function()
             return Library.ESP:Add({
                 Model = obj,
                 Name = obj.Name,
                 ESPType = "Highlight",
                 Color = color,
+                FillColor = color,
+                OutlineColor = color,
+                FillTransparency = transparency or 0.5,
+                OutlineTransparency = 0,
                 MaxDistance = 3000,
                 OnDestroyFunc = function() highlightObjects[obj] = nil end,
             })
@@ -562,7 +626,7 @@ local ESPZ = {
     Name = true, ShowDist = true,
     Health = true, HealthSide = "Left", HealthGradient = true,
     Tracer = false, TracerFrom = "Bottom",
-    Arrow = false, ArrowShape = "Triangle", ArrowPlacement = "Edge", ArrowSize = 12,
+    Arrow = false, ArrowShape = "Arrow", ArrowPlacement = "Edge", ArrowSize = 12,
     Highlight = false, HighlightDepth = "Through walls", FillTransparency = 0.5, OutlineTransparency = 0,
     Skeleton = false,
 }
@@ -575,7 +639,7 @@ local ESPP = {
     DisplayNames = true, TeamName = false, ShowDist = true, Speed = false, Meters = true, DynamicText = true,
     Health = true, HealthSide = "Left", HealthGradient = true, HealthText = false, DamageText = false,
     Tracer = false, TracerFrom = "Bottom", TracerTo = "Feet",
-    Arrow = false, ArrowShape = "Triangle", ArrowPlacement = "Edge", ArrowSize = 12, ArrowOutline = true,
+    Arrow = false, ArrowShape = "Arrow", ArrowPlacement = "Edge", ArrowSize = 12, ArrowOutline = true,
     ArrowScale = false, ArrowFade = false, ArrowMax = 0, ArrowPulse = false,
     Highlight = false, HighlightDepth = "Through walls", FillTransparency = 0.5, OutlineTransparency = 0,
     Skeleton = false,
@@ -603,7 +667,7 @@ local ZOMBIE_SPEC = {
     { g = 'Lines & arrows', t = 'toggle', k = 'Tracer', n = 'Tracer', f = 'ZESP_Tracer' },
     { g = 'Lines & arrows', t = 'dropdown', k = 'TracerFrom', n = 'Tracer from', f = 'ZESP_TFrom', o = { 'Top', 'Bottom', 'Center', 'Mouse' } },
     { g = 'Lines & arrows', t = 'toggle', k = 'Arrow', n = 'Off-screen arrow', f = 'ZESP_Arrow' },
-    { g = 'Lines & arrows', t = 'dropdown', k = 'ArrowShape', n = 'Arrow shape', f = 'ZESP_AShape', o = { 'Triangle', 'Chevron', 'Arrow' } },
+    { g = 'Lines & arrows', t = 'dropdown', k = 'ArrowShape', n = 'Arrow shape', f = 'ZESP_AShape', o = { 'Arrow', 'Chevron', 'Dot' } },
     { g = 'Lines & arrows', t = 'dropdown', k = 'ArrowPlacement', n = 'Arrow placement', f = 'ZESP_APlace', o = { 'Edge', 'Ring' } },
     { g = 'Lines & arrows', t = 'slider', k = 'ArrowSize', n = 'Arrow size', f = 'ZESP_ASize', min = 4, max = 30, inc = 1 },
     { g = 'Highlight & skeleton', t = 'toggle', k = 'Highlight', n = 'Highlight', f = 'ZESP_HL' },
@@ -643,7 +707,7 @@ local PLAYER_SPEC = {
     { g = 'Lines & arrows', t = 'dropdown', k = 'TracerFrom', n = 'Tracer from', f = 'PESP_TFrom', o = { 'Top', 'Bottom', 'Center', 'Mouse' }, lib = { 'Settings', 'Tracer', 'From' } },
     { g = 'Lines & arrows', t = 'dropdown', k = 'TracerTo', n = 'Tracer to', f = 'PESP_TTo', o = { 'Feet', 'Center', 'Head' }, lib = { 'Settings', 'Tracer', 'To' } },
     { g = 'Lines & arrows', t = 'toggle', k = 'Arrow', n = 'Arrow', f = 'PESP_Arrow', lib = { 'Settings', 'Arrow', 'Enabled' } },
-    { g = 'Lines & arrows', t = 'dropdown', k = 'ArrowShape', n = 'Arrow shape', f = 'PESP_AShape', o = { 'Triangle', 'Chevron', 'Arrow' }, lib = { 'Settings', 'Arrow', 'Shape' } },
+    { g = 'Lines & arrows', t = 'dropdown', k = 'ArrowShape', n = 'Arrow shape', f = 'PESP_AShape', o = { 'Arrow', 'Chevron', 'Dot' }, lib = { 'Settings', 'Arrow', 'Shape' } },
     { g = 'Lines & arrows', t = 'dropdown', k = 'ArrowPlacement', n = 'Arrow placement', f = 'PESP_APlace', o = { 'Edge', 'Ring' }, lib = { 'Settings', 'Arrow', 'Placement' } },
     { g = 'Lines & arrows', t = 'slider', k = 'ArrowSize', n = 'Arrow size', f = 'PESP_ASize', min = 4, max = 30, inc = 1, lib = { 'Settings', 'Arrow', 'Size' } },
     { g = 'Lines & arrows', t = 'toggle', k = 'ArrowOutline', n = 'Arrow outline', f = 'PESP_AOut', lib = { 'Settings', 'Arrow', 'Outline' } },
@@ -705,7 +769,7 @@ local function applyESPGlobals()
     G.Tracers = (Z.Tracer or P.Tracer) and true or false
     G.Arrows = (Z.Arrow or P.Arrow) and true or false
     G.Skeleton = (Z.Skeleton or P.Skeleton) and true or false
-    G.Highlighters = (Z.Highlight or P.Highlight) and true or false
+    G.Highlighters = true   -- object highlights need this on; each object's ESPType decides
     G.Billboards = Z.Name and true or false
     G.Distance = (Z.ShowDist or P.ShowDist) and true or false
 end
@@ -718,6 +782,8 @@ local function applyPlayerESP()
         if s.lib then pcall(setPath, lib, s.lib, ESPP[s.k]) end
     end
     pcall(setPath, lib, { 'Settings', 'ESPType' }, ESPP.Highlight and 'Highlight' or 'Text')
+    pcall(setPath, lib, { 'Settings', 'FillColor' }, ESPP.Color)
+    pcall(setPath, lib, { 'Settings', 'OutlineColor' }, ESPP.Color)
     pcall(function() lib:ApplyTemplate() end)
     applyESPGlobals()
 end
@@ -733,6 +799,8 @@ local function zombieSettings(npc)
         Name = npc.Name,
         ESPType = c.Highlight and 'Highlight' or 'Text',
         Color = c.Color,
+        FillColor = c.Color,
+        OutlineColor = c.Color,
         MaxDistance = c.MaxDistance,
         HighlightDepth = c.HighlightDepth,
         FillTransparency = c.FillTransparency,
@@ -1223,11 +1291,20 @@ oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
 
     -- Head Force: change the hit part of a RegisterHit call (see applyHeadForce).
     -- If our code fails, the game's own call still goes through unchanged.
-    if Config.headForce and method == "FireServer" and typeof(self) == "Instance" and self.Name == "RegisterHit" then
+    -- RegisterHit: Head Force changes the hit part, the hit monitor only reads (both optional)
+    if method == "FireServer" and typeof(self) == "Instance" and self.Name == "RegisterHit" and (Config.headForce or Config.hitMonitor) then
         local argc = select("#", ...)
         local args = {...}
-        local okHF, errHF = pcall(applyHeadForce, args[1])
-        if not okHF then warnOnce("head force", errHF) end
+        if Config.headForce then
+            local okHF, errHF = pcall(applyHeadForce, args[1])
+            if not okHF then warnOnce("head force", errHF) end
+        end
+        if Config.hitMonitor then
+            local okW, watch = pcall(beginWatch, args[1], Config.sendingSource or "game")
+            if okW and watch then
+                task.delay(0.4, function() pcall(endWatch, watch) end)
+            end
+        end
         return oldNamecall(self, table.unpack(args, 1, argc))
     end
 
@@ -1502,10 +1579,12 @@ task.spawn(function()
         local wantBulwark = (Config.hitBulwark or zombiesOn) and true or false
         local wantBosses  = Config.hitBosses and true or false
         if wantZombies or wantBulwark or wantBosses then
+            Config.sendingSource = "auto"
             local okA, errA = pcall(function()
                 fireHits(collectHitTargets(wantZombies, wantBosses, wantBulwark))
             end)
             if not okA then warnOnce("auto hit", errA) end
+            Config.sendingSource = "game"
         end
     end
 end)
@@ -1521,7 +1600,8 @@ do
     local function snapshotNumbers(npc)
         local out = {}
         local hum = npc:FindFirstChildOfClass("Humanoid")
-        if hum then out["Humanoid.Health"] = hum.Health end
+        if hum then out["Humanoid.Health"] = hum.Health; out["Humanoid.MaxHealth"] = hum.MaxHealth end
+        for name, value in pairs(npc:GetAttributes()) do if type(value) == "number" then out["attr." .. name] = value end end
         for _, d in ipairs(npc:GetDescendants()) do
             if d:IsA("NumberValue") or d:IsA("IntValue") then
                 out[d:GetFullName()] = d.Value
@@ -2545,6 +2625,7 @@ end})
     end
     S_Auto:AddToggle({ Name = 'Strict line check', Flag = 'StrictLine', Default = true,
         Callback = function(v) Config.strictLineCheck = v and true or false end })
+    S_Head:AddToggle({ Name = 'Hit monitor (console)', Flag = 'HitMonitor', Default = false, Callback = function(v) Config.hitMonitor = v and true or false end })
     S_Head:AddButton({ Name = 'Probe hit parts (console)', Callback = function() task.spawn(runHitProbe) end })
 end
 
