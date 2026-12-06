@@ -35,9 +35,10 @@ do
         typingUntil = os.clock() + 0.15
     end))
 
+    -- The library's own check: a visible focused text box counts; a hidden one that kept the focus is let go.
     function Library:IsTyping()
-        local ok, box = pcall(function() return UserInputService:GetFocusedTextBox() end)
-        if ok and box then
+        local ok, typing = pcall(HawkLib._typing)
+        if ok and typing then
             return true
         end
         return os.clock() < typingUntil
@@ -111,13 +112,6 @@ do
         return list
     end
 
-    local function keyName(key)
-        if typeof(key) == 'EnumItem' then
-            return key.Name
-        end
-        return 'None'
-    end
-
     local function decimalsOf(rounding)
         if type(rounding) ~= 'number' or rounding <= 0 then
             return 0
@@ -184,19 +178,9 @@ do
         self.hawk:Refresh(list or {}, true)
     end
 
+    -- The library keeps the state for Toggle, Hold and Always, mouse buttons and numpad twins included.
     function KeyPickerMethods:GetState()
-        if self._mode == 'Always' then
-            return true
-        end
-        if self._mode == 'Toggle' then
-            return self._toggled == true
-        end
-        local key = self.hawk.Value
-        if typeof(key) ~= 'EnumItem' then
-            return false
-        end
-        local ok, down = pcall(function() return UserInputService:IsKeyDown(key) end)
-        return ok and down == true
+        return self.hawk:GetState() == true
     end
 
     local buildToggle, buildSlider, buildDropdown, buildInput, buildKeyPicker, buildColorPicker
@@ -332,22 +316,22 @@ do
 
     buildKeyPicker = function(container, flag, opts)
         local text = opts.Text or opts.Name or flag or 'Keybind'
-        local e = newElement('KeyPicker', { _container = container, _mode = opts.Mode or 'Toggle', _toggled = false }, KeyPickerMethods)
+        local e = newElement('KeyPicker', { _container = container, _mode = opts.Mode or 'Toggle' }, KeyPickerMethods)
+        -- The library keeps the state: Toggle flips on a press, Hold follows the key or button until it is up, Always
+        -- holds on. The Mode dropdown is the one place the mode is set, so the chip's right-click mode rows are hidden.
         e.hawk = container.Hawk:Keybind({
             Name = text,
             Default = opts.Default,
+            Mode = e._mode,
             Flag = flag,
-            Callback = function()
-                if e._mode == 'Toggle' then
-                    e._toggled = not e._toggled
-                end
-            end,
+            Callback = function() end,
             OnChanged = function()
                 fire(e._changed, e.Value)
             end,
         })
+        e.hawk:SetMenuVisibility(false)
         e._read = function()
-            return keyName(e.hawk.Value)
+            return e.hawk:GetValue()
         end
         e._write = function(value)
             e.hawk:Set(value)
@@ -358,7 +342,7 @@ do
             Default = e._mode,
             Callback = function(value)
                 e._mode = value
-                e._toggled = false
+                e.hawk:SetMode(value)
             end,
         })
         if type(opts.Callback) == 'function' then
