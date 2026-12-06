@@ -26,6 +26,7 @@ local originalBrightness = Lighting.Brightness
 -- ─── CONFIG ───────────────────────────────────────────────────────────────────
 
 local Config = {
+    warned = {},
     npcTypeOn = {},
     strictLineCheck = true,
     -- Combat
@@ -143,6 +144,28 @@ local Config = {
     interactEspOn     = false,
     -- Silent Aim dùng chung FOV với aimbot
 }
+
+-- ─── helpers (after Config, before any code that calls them) ─────────────────
+local function notify(msg)
+    local ok = pcall(function() Library:Notify({ Title = 'Tokai HUB', Content = tostring(msg), Duration = 3 }) end)
+    if not ok then warn("[Tokai] " .. tostring(msg)) end
+end
+
+local function warnOnce(key, err)
+    if Config.warned[key] then return end
+    Config.warned[key] = true
+    warn("[Tokai] " .. key .. " error: " .. tostring(err))
+end
+
+-- skin ids come from the game's own skin folder; anything else is refused before it can break the viewmodel
+local function skinExists(name)
+    local ok, folder = pcall(function()
+        return game:GetService("ReplicatedStorage").Assets.CosmeticItems.List.WeaponItems.Skins.List
+    end)
+    if not ok or not folder then return true end
+    return folder:FindFirstChild(name) ~= nil
+end
+
 
 -- ─── STATE ────────────────────────────────────────────────────────────────────
 
@@ -335,18 +358,38 @@ end
 
 -- Highlight: mỗi object là một object của Library.ESP (ESPType Highlight). Màu chỉnh ở tab ESP.
 local function AddHighlight(obj, color, transparency)
-    if not obj or not obj.Parent or highlightObjects[obj] or not Library.ESP then return end
-    local ok, esp = pcall(function()
-        return Library.ESP:Add({
-            Model = obj,
-            Name = obj.Name,
-            ESPType = "Highlight",
-            Color = color,
-            MaxDistance = 3000,
-            OnDestroyFunc = function() highlightObjects[obj] = nil end,
-        })
-    end)
-    if ok and esp then highlightObjects[obj] = esp end
+    if not obj or not obj.Parent or highlightObjects[obj] then return end
+    local esp
+    if Library.ESP then
+        local ok, res = pcall(function()
+            return Library.ESP:Add({
+                Model = obj,
+                Name = obj.Name,
+                ESPType = "Highlight",
+                Color = color,
+                MaxDistance = 3000,
+                OnDestroyFunc = function() highlightObjects[obj] = nil end,
+            })
+        end)
+        if ok and res then
+            esp = res
+        else
+            warnOnce("library ESP Add", res)
+        end
+    end
+    if not esp then
+        -- fallback: plain Roblox Highlight, does not need the library
+        local hl = Instance.new("Highlight")
+        hl.FillColor = color
+        hl.OutlineColor = color
+        hl.FillTransparency = transparency or 0.5
+        hl.OutlineTransparency = 0
+        hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        hl.Adornee = obj
+        hl.Parent = obj
+        esp = { Deleted = false, Destroy = function(self) self.Deleted = true; hl:Destroy() end }
+    end
+    highlightObjects[obj] = esp
 end
 
 local function RemoveHighlight(obj)
@@ -1178,27 +1221,34 @@ oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
     local method = getnamecallmethod()
     if Config.antiKick and self == lp and method:lower() == "kick" then return end
 
-    -- Head Force: mọi lần RegisterHit đều đổi part thành Head (xem applyHeadForce)
+    -- Head Force: change the hit part of a RegisterHit call (see applyHeadForce).
+    -- If our code fails, the game's own call still goes through unchanged.
     if Config.headForce and method == "FireServer" and typeof(self) == "Instance" and self.Name == "RegisterHit" then
         local argc = select("#", ...)
         local args = {...}
-        applyHeadForce(args[1])
+        local okHF, errHF = pcall(applyHeadForce, args[1])
+        if not okHF then warnOnce("head force", errHF) end
         return oldNamecall(self, table.unpack(args, 1, argc))
     end
 
-    -- Silent Aim + No Spread
+    -- Silent Aim + No Spread: only for the game's "raycast_npc_neutral" shots
     if method == RAYCAST_METHOD and self == Workspace then
         local origin, dir, params = ...
         if params and params.CollisionGroup == "raycast_npc_neutral" then
             local doSpread = Config.noSpread
             local doSilent = Config.raycasting and target.position ~= nil
             if doSpread or doSilent then
-                if doSpread then dir = camera.CFrame.LookVector * dir.Magnitude end
-                if doSilent then
-                    local toTarget = target.position - origin
-                    if toTarget.Magnitude > 0.001 then dir = toTarget.Unit * dir.Magnitude end
-                end
-                return oldNamecall(self, origin, dir, params)
+                local okRc, newDir = pcall(function()
+                    local d = dir
+                    if doSpread then d = camera.CFrame.LookVector * dir.Magnitude end
+                    if doSilent then
+                        local toTarget = target.position - origin
+                        if toTarget.Magnitude > 0.001 then d = toTarget.Unit * dir.Magnitude end
+                    end
+                    return d
+                end)
+                if okRc then return oldNamecall(self, origin, newDir, params) end
+                warnOnce("silent aim / no spread", newDir)
             end
         end
     end
@@ -1452,9 +1502,10 @@ task.spawn(function()
         local wantBulwark = (Config.hitBulwark or zombiesOn) and true or false
         local wantBosses  = Config.hitBosses and true or false
         if wantZombies or wantBulwark or wantBosses then
-            pcall(function()
+            local okA, errA = pcall(function()
                 fireHits(collectHitTargets(wantZombies, wantBosses, wantBulwark))
             end)
+            if not okA then warnOnce("auto hit", errA) end
         end
     end
 end)
@@ -1688,10 +1739,6 @@ local TeleportService = game:GetService("TeleportService")
 local HttpService     = game:GetService("HttpService")
 local VirtualUser     = game:GetService("VirtualUser")
 
-local function notify(msg)
-    local ok = pcall(function() Library:Notify({ Title = 'Tokai HUB', Content = tostring(msg), Duration = 3 }) end)
-    if not ok then warn("[Tokai] " .. tostring(msg)) end
-end
 
 -- ─── TELEPORT ─────────────────────────────────────────────────────────────────
 
@@ -1929,6 +1976,7 @@ local skinPick   = {primary = false, secondary = false, melee = false}
 local skinChoice = SKIN_NAMES[1]
 
 local function applySkin()
+    if not skinExists(skinChoice) then notify("skin not in this build: " .. tostring(skinChoice)); return end
     local char = lp.Character
     if not char then notify("no character yet"); return end
     local changed = 0
