@@ -545,7 +545,7 @@ function Fonts.Resolve(name)
 end
 
 HawkWindow = HawkLib:CreateWindow({
-    Name = 'Tokaihub | BRM5 Gen2 v1.4.4b Mobile',
+    Name = 'Tokaihub | BRM5 v1.5.1 gen3 Mobile',
     Size = UDim2.fromOffset(568, 660),
     ToggleButton = { Platform = 'Both', Icon = 'layout-grid' },
     Backdrop = { Weather = 'None', Tint = 0.45 },
