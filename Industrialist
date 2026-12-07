@@ -1,16 +1,18 @@
 -- Graphyte | Industrialist, as a tab in your HawkTokaiLib window.
 -- Hub already open: a "Graphyte" tab is added to it. Nothing else in the hub is touched.
 -- No hub open: a window with only Graphyte opens, with the library's normal Home tab.
--- Not touched: your other tabs, your Settings tab, themes, configs, the hide key.
--- No element has a Flag, so the hub's configs neither save nor overwrite Graphyte.
+-- Not touched on its own: your other tabs, your Settings tab, the hide key, your hub configs.
+-- Graphyte's settings save to its own folder. Theme, font and glass change the whole hub, and only when you press them.
 -- PC: mouse and keys. Phone: taps and buttons (keybinds are PC only).
 -- Running it again in the same session does nothing.
--- Game remotes, from the dump:
---   PlacementSystem.PlaceBind  InvokeServer(def, cframe, nil, autobuy, true, autoConnect), false = failed
---   PlacementSystem.Delete     FireServer(model) or FireServer({models})
+-- Game remotes and data, from the dump:
+--   PlacementSystem.PlaceBind   InvokeServer(def, cframe, nil, autobuy, true, autoConnect), false = failed
+--   PlacementSystem.Delete      FireServer(model) or FireServer({models})
+--   PlacementSystem.WireBind    InvokeServer(connectorA, connectorB), false = failed
+--   PlacementSystem.PipeBind    InvokeServer(pipeA, pipeB, nil), false = failed
 -- A machine is Workspace.Plots.<Category>.<model> with attribute "Name" = building def name.
--- Wires and pipes: paste runs the game's own auto connect, so adjacent connectors re-link.
--- The source routing is not copied.
+-- A link is an ObjectValue in <connector>.Power.Buffer or <pipe>.Pipe.PipeDecorations, named by the
+-- world point where the link sits. Two connectors that hold the same point are the two ends of one link.
 
 local LIB_URL = "https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/refs/heads/main/Source.luau"
 
@@ -51,6 +53,8 @@ local PS = RS:WaitForChild("PlacementSystem")
 local Buildings = PS:WaitForChild("Buildings")
 local PlaceBind = PS:WaitForChild("PlaceBind")
 local DeleteRemote = PS:WaitForChild("Delete")
+local WireBind = PS:WaitForChild("WireBind")
+local PipeBind = PS:WaitForChild("PipeBind")
 local Money = RS:WaitForChild("Money")
 local Plots = WS:WaitForChild("Plots")
 
@@ -64,7 +68,8 @@ local function track(conn)
 end
 
 -- State
-local clip = nil -- {items = {{cat, name, rel = {12 numbers}}}}; rel is relative to the group centre
+local gone = false -- set by the Gỡ button or when the hub closes; every action then does nothing
+local clip = nil -- {items = {{cat, name, rel = {12 numbers}}}, links = {...}}; rel is relative to the group centre
 local pasting = false
 local pasteBusy = false
 local rot = 0
@@ -82,11 +87,15 @@ local origWalk = nil
 local origShadows = Lighting.GlobalShadows
 local rejoining = false
 local nameTags = {} -- building -> BillboardGui
+local currentCfg = nil -- last config loaded or saved in this session
 local DRAG_PX = 6
 local HIGHLIGHT_LIMIT = 200
 local NAME_CAP = 400
-local CODE_PREFIX = "MTC1:"
 local BUILD_DIR = "HawkTokaiLib/GraphyteBuilds"
+local CONFIG_DIR = "HawkTokaiLib/Graphyte/configs"
+local AUTOLOAD_PATH = "HawkTokaiLib/Graphyte/autoload.txt"
+local CODE_PREFIX = "MTC1:"
+local CFG_PREFIX = "GXC1:"
 
 -- Scene folders and the PC drag box
 local selFolder = Instance.new("Folder")
@@ -291,6 +300,9 @@ local function clearSel()
 end
 
 local function clearAndNotify()
+    if gone then
+        return
+    end
     clearSel()
     notify("bỏ chọn hết")
 end
@@ -314,6 +326,9 @@ local function prune()
 end
 
 local function selectAllBuildings()
+    if gone then
+        return
+    end
     for _, b in ipairs(allBuildings()) do
         addSel(b)
     end
@@ -321,6 +336,9 @@ local function selectAllBuildings()
 end
 
 local function selectType()
+    if gone then
+        return
+    end
     local t = H.typeDrop.Get()
     if t == nil then
         notify("chọn một loại máy trước", "Warning")
@@ -337,11 +355,17 @@ local function selectType()
 end
 
 local function refreshTypeList()
+    if gone then
+        return
+    end
     H.typeDrop.Refresh(typeOptions(), false, true)
     notify("đã làm mới danh sách loại")
 end
 
 local function selectNear()
+    if gone then
+        return
+    end
     if not lastTap or not lastTap.Parent then
         notify("chạm một máy trước", "Warning")
         return
@@ -363,6 +387,9 @@ local function selectNear()
 end
 
 local function goToSelection()
+    if gone then
+        return
+    end
     local list = selectedList()
     if #list == 0 then
         notify("chọn máy trước", "Warning")
@@ -439,6 +466,9 @@ local function enterPaste()
 end
 
 local function togglePaste()
+    if gone then
+        return
+    end
     if pasting then
         exitPaste()
     else
@@ -447,6 +477,9 @@ local function togglePaste()
 end
 
 local function rotateStep()
+    if gone then
+        return
+    end
     rot = (rot + 90) % 360
 end
 
@@ -511,8 +544,104 @@ local function findPlaced(cat, name, cf)
     return best
 end
 
+-- Links: the game stores each link as an ObjectValue under a connector or pipe, named by the world point.
+-- buildLinks reads them from the selection; restoreLinks calls WireBind / PipeBind for the copied pairs.
+local function bindLink(kind, a, b)
+    local function try(x, y)
+        local called, res = pcall(function()
+            if kind == "power" then
+                return WireBind:InvokeServer(x, y)
+            end
+            return PipeBind:InvokeServer(x, y, nil)
+        end)
+        return called and res ~= false
+    end
+    return try(a, b) or try(b, a)
+end
+
+-- recs: array of {b = machine, pv = its pivot}. Returns links that index into recs.
+local function buildLinks(recs)
+    local map = {}
+    for idx, r in ipairs(recs) do
+        for _, d in ipairs(r.b:GetDescendants()) do
+            if d:IsA("ObjectValue") and d.Parent and (d.Parent.Name == "Buffer" or d.Parent.Name == "PipeDecorations") then
+                local owner = d.Parent.Parent and d.Parent.Parent.Parent
+                if owner and owner:IsA("BasePart") then
+                    local kind = d.Parent.Name == "Buffer" and "power" or "pipe"
+                    local k = kind .. "|" .. d.Name
+                    map[k] = map[k] or {}
+                    table.insert(map[k], { idx = idx, part = owner, pv = r.pv })
+                end
+            end
+        end
+    end
+    local links = {}
+    for k, list in pairs(map) do
+        if #list == 2 and list[1].part ~= list[2].part then
+            local A, B = list[1], list[2]
+            table.insert(links, {
+                a = A.idx,
+                b = B.idx,
+                kind = string.sub(k, 1, string.find(k, "|") - 1),
+                ca = A.part.Name,
+                cb = B.part.Name,
+                oa = { A.pv:ToObjectSpace(A.part.CFrame):GetComponents() },
+                ob = { B.pv:ToObjectSpace(B.part.CFrame):GetComponents() },
+            })
+        end
+    end
+    return links
+end
+
+-- jobs[i] = {cat, name, cf} of what was placed; okFlags[i] = true when that one was placed.
+local function restoreLinks(jobs, okFlags, links)
+    local partCache = {}
+    local function partsOf(model)
+        if not partCache[model] then
+            local list = {}
+            for _, d in ipairs(model:GetDescendants()) do
+                if d:IsA("BasePart") then
+                    table.insert(list, d)
+                end
+            end
+            partCache[model] = list
+        end
+        return partCache[model]
+    end
+    local function connectorNear(model, name, wantCf)
+        local best, bestD = nil, 2.5
+        for _, p in ipairs(partsOf(model)) do
+            if p.Name == name then
+                local d = (p.Position - wantCf.Position).Magnitude
+                if d < bestD then
+                    best, bestD = p, d
+                end
+            end
+        end
+        return best
+    end
+    local restored, tried = 0, 0
+    for _, l in ipairs(links) do
+        if okFlags[l.a] and okFlags[l.b] then
+            tried += 1
+            local ja, jb = jobs[l.a], jobs[l.b]
+            local mA = findPlaced(ja.cat, ja.name, ja.cf)
+            local mB = findPlaced(jb.cat, jb.name, jb.cf)
+            if mA and mB then
+                local pA = connectorNear(mA, l.ca, ja.cf * CFrame.new(table.unpack(l.oa)))
+                local pB = connectorNear(mB, l.cb, jb.cf * CFrame.new(table.unpack(l.ob)))
+                if pA and pB and bindLink(l.kind, pA, pB) then
+                    restored += 1
+                end
+            end
+        end
+    end
+    return restored, tried
+end
+
+-- Paste
 local function pasteNow()
-    if not (pasting and clip) or pasteBusy then
+    if gone or not (pasting and clip) or pasteBusy then
         return
     end
     local base = basePoint()
@@ -522,6 +651,7 @@ local function pasteNow()
     local speed = math.clamp(H.placeSpeed.Value, 1, 32)
     local doBuy = H.autoBuy.Value == true
     local doConnect = H.autoConnect.Value == true
+    local links = clip.links or {}
     local jobs = {}
     for _, it in ipairs(clip.items) do
         table.insert(jobs, { cat = it.cat, name = it.name, cf = base * CFrame.new(table.unpack(it.rel)) })
@@ -529,10 +659,11 @@ local function pasteNow()
     pasteBusy = true
     status = "đang đặt"
     task.spawn(function()
-        local done = {}
+        local okFlags = {}
+        local doneJobs = {}
         local failed = 0
         local inFlight = 0
-        for _, job in ipairs(jobs) do
+        for i, job in ipairs(jobs) do
             while inFlight >= speed do
                 task.wait()
             end
@@ -547,7 +678,8 @@ local function pasteNow()
                     ok = called and res ~= false
                 end
                 if ok then
-                    table.insert(done, job)
+                    okFlags[i] = true
+                    table.insert(doneJobs, job)
                 else
                     failed += 1
                 end
@@ -557,10 +689,18 @@ local function pasteNow()
         while inFlight > 0 do
             task.wait()
         end
-        if #done > 0 then
-            pushUndo({ kind = "paste", items = done })
+        if #doneJobs > 0 then
+            pushUndo({ kind = "paste", items = doneJobs })
         end
-        notify("đã dán " .. #done .. (failed > 0 and (", lỗi " .. failed) or ""), failed > 0 and "Warning" or "Success")
+        local linked, tried = 0, 0
+        if #links > 0 and #doneJobs > 0 then
+            task.wait(1.2)
+            linked, tried = restoreLinks(jobs, okFlags, links)
+        end
+        notify(
+            "đã dán " .. #doneJobs .. (failed > 0 and (", lỗi " .. failed) or "") .. (tried > 0 and (", nối lại " .. linked .. " / " .. tried .. " dây và ống") or ""),
+            failed > 0 and "Warning" or "Success"
+        )
         pasteBusy = false
         if H.keepPasting.Value then
             status = "đang dán"
@@ -570,8 +710,11 @@ local function pasteNow()
     end)
 end
 
--- Called by the "Place here" button, and by the phone flow after a tap.
+-- Called by the "Place here" button.
 local function placeHere()
+    if gone then
+        return
+    end
     if not pasting then
         notify("bật chế độ dán trước", "Warning")
         return
@@ -581,6 +724,9 @@ end
 
 -- Copy: the centre of the selection is the anchor, every machine is stored relative to it.
 local function copySelected()
+    if gone then
+        return
+    end
     local list = selectedList()
     if #list == 0 then
         notify("chọn máy trước", "Warning")
@@ -592,7 +738,7 @@ local function copySelected()
         local p = pivotOf(b)
         if p then
             sum += p.Position
-            table.insert(valid, { b = b, cf = p })
+            table.insert(valid, { b = b, pv = p })
         end
     end
     if #valid == 0 then
@@ -604,11 +750,12 @@ local function copySelected()
         table.insert(items, {
             cat = categoryOf(v.b),
             name = v.b:GetAttribute("Name"),
-            rel = { anchor:ToObjectSpace(v.cf):GetComponents() },
+            rel = { anchor:ToObjectSpace(v.pv):GetComponents() },
         })
     end
-    clip = { items = items }
-    notify("đã sao chép " .. #items .. " máy", "Success")
+    local links = buildLinks(valid)
+    clip = { items = items, links = links }
+    notify("đã sao chép " .. #items .. " máy, " .. #links .. " dây và ống", "Success")
     if H.deselectAfterCopy.Value then
         clearSel()
     end
@@ -621,6 +768,9 @@ end
 
 -- Delete, replace, move, undo
 local function deleteSelected()
+    if gone then
+        return
+    end
     local list = selectedList()
     if #list == 0 then
         notify("chưa chọn máy", "Warning")
@@ -644,6 +794,9 @@ end
 -- Delete first (the spot is occupied), then place the new type on the same cframe.
 -- If the place fails, the old type goes back on the same cframe.
 local function replaceSelected(typed)
+    if gone then
+        return
+    end
     if typed == nil or typed == "" then
         notify("chọn loại mới trong danh sách trước", "Warning")
         return
@@ -698,9 +851,12 @@ local function replaceSelected(typed)
     end)
 end
 
--- Moves the selected machines by an offset: delete, then place each one at its new spot.
--- A machine that cannot be placed goes back where it was.
+-- Moves the selected machines by an offset: delete, then place each one at its new spot,
+-- then link the copied pairs again. A machine that cannot be placed goes back where it was.
 local function moveSelected(offset)
+    if gone then
+        return
+    end
     local list = selectedList()
     if #list == 0 then
         notify("chưa chọn máy", "Warning")
@@ -712,6 +868,7 @@ local function moveSelected(offset)
         if p then
             table.insert(recs, {
                 b = b,
+                pv = p,
                 cat = categoryOf(b),
                 name = b:GetAttribute("Name"),
                 oldCf = p,
@@ -722,14 +879,18 @@ local function moveSelected(offset)
     if #recs == 0 then
         return
     end
+    local links = buildLinks(recs)
     local doBuy = H.autoBuy.Value == true
     local doConnect = H.autoConnect.Value == true
     status = "đang dời"
     task.spawn(function()
         DeleteRemote:FireServer(list)
         waitAllGone(list, 3)
+        local okFlags = {}
         local moved = {}
-        for _, r in ipairs(recs) do
+        local jobs = {}
+        for i, r in ipairs(recs) do
+            jobs[i] = { cat = r.cat, name = r.name, cf = r.newCf }
             local def = findDef(r.cat, r.name)
             local ok = false
             if def then
@@ -739,6 +900,7 @@ local function moveSelected(offset)
                 ok = called and res ~= false
             end
             if ok then
+                okFlags[i] = true
                 table.insert(moved, r)
             elseif def then
                 pcall(function()
@@ -749,6 +911,11 @@ local function moveSelected(offset)
         if #moved > 0 then
             pushUndo({ kind = "move", items = moved })
         end
+        local linked, tried = 0, 0
+        if #links > 0 and #moved > 0 then
+            task.wait(1.2)
+            linked, tried = restoreLinks(jobs, okFlags, links)
+        end
         task.wait(0.6)
         clearSel()
         for _, r in ipairs(moved) do
@@ -758,7 +925,10 @@ local function moveSelected(offset)
             end
         end
         status = "rảnh"
-        notify("đã dời " .. #moved .. " / " .. #recs .. " máy", #moved == #recs and "Success" or "Warning")
+        notify(
+            "đã dời " .. #moved .. " / " .. #recs .. " máy" .. (tried > 0 and (", nối lại " .. linked .. " / " .. tried) or ""),
+            #moved == #recs and "Success" or "Warning"
+        )
     end)
 end
 
@@ -768,6 +938,9 @@ local function stepVec(ax, ay, az)
 end
 
 local function undoLast()
+    if gone then
+        return
+    end
     local rec = table.remove(undoStack)
     if not rec then
         notify("không có gì để hoàn tác", "Warning")
@@ -835,18 +1008,21 @@ local function undoLast()
     end)
 end
 
--- Build library: saved to BUILD_DIR/builds.json
-local function ensureBuildDir()
-    if typeof(makefolder) == "function" and typeof(isfolder) == "function" then
-        if not isfolder("HawkTokaiLib") then
-            makefolder("HawkTokaiLib")
-        end
-        if not isfolder(BUILD_DIR) then
-            makefolder(BUILD_DIR)
+-- Folders
+local function ensureDir(path)
+    if typeof(makefolder) ~= "function" or typeof(isfolder) ~= "function" then
+        return
+    end
+    local acc = nil
+    for part in string.gmatch(path, "[^/]+") do
+        acc = acc and (acc .. "/" .. part) or part
+        if not isfolder(acc) then
+            makefolder(acc)
         end
     end
 end
 
+-- Build library: saved to BUILD_DIR/builds.json
 local function buildsPath()
     return BUILD_DIR .. "/builds.json"
 end
@@ -855,7 +1031,7 @@ local function saveBuilds()
     if typeof(writefile) ~= "function" then
         return
     end
-    ensureBuildDir()
+    ensureDir(BUILD_DIR)
     pcall(writefile, buildsPath(), HttpService:JSONEncode(builds))
 end
 
@@ -893,6 +1069,9 @@ local function selectedBuildIndex()
 end
 
 local function saveBuild(name)
+    if gone then
+        return
+    end
     if not clip then
         notify("clipboard trống", "Warning")
         return
@@ -907,6 +1086,9 @@ local function saveBuild(name)
 end
 
 local function loadSelectedBuild()
+    if gone then
+        return false
+    end
     local idx = selectedBuildIndex()
     local b = idx and builds[idx]
     if not b then
@@ -928,6 +1110,9 @@ local function pasteSelectedBuild()
 end
 
 local function deleteSelectedBuild()
+    if gone then
+        return
+    end
     local idx = selectedBuildIndex()
     if not idx then
         notify("chọn một build trước", "Warning")
@@ -939,7 +1124,7 @@ local function deleteSelectedBuild()
     notify("đã xoá build " .. tostring(b.name))
 end
 
--- Build codes: "MTC1:" + hex of the JSON of the clipboard
+-- Hex helpers for the codes (builds and settings)
 local function toHex(s)
     return (s:gsub(".", function(c)
         return string.format("%02x", string.byte(c))
@@ -952,29 +1137,41 @@ local function fromHex(h)
     end))
 end
 
-local function exportCode()
-    if not clip then
-        notify("clipboard trống", "Warning")
-        return
-    end
-    local code = CODE_PREFIX .. toHex(HttpService:JSONEncode(clip))
-    Window:CopyToClipboard(code, "mã build")
-end
-
-local function importCode(raw)
+local function readClipboardCode(raw, prefix)
     local src = (raw or ""):gsub("%s+", "")
     if src == "" and typeof(getclipboard) == "function" then
         src = ((getclipboard() or ""):gsub("%s+", ""))
     end
-    if src:sub(1, #CODE_PREFIX) ~= CODE_PREFIX then
-        notify("không phải mã build", "Warning")
-        return
+    if src:sub(1, #prefix) ~= prefix then
+        return nil
     end
     local ok, data = pcall(function()
-        return HttpService:JSONDecode(fromHex(src:sub(#CODE_PREFIX + 1)))
+        return HttpService:JSONDecode(fromHex(src:sub(#prefix + 1)))
     end)
-    if not ok or typeof(data) ~= "table" or typeof(data.items) ~= "table" then
-        notify("mã build bị hỏng", "Error")
+    if ok and typeof(data) == "table" then
+        return data
+    end
+    return nil
+end
+
+local function exportCode()
+    if gone then
+        return
+    end
+    if not clip then
+        notify("clipboard trống", "Warning")
+        return
+    end
+    Window:CopyToClipboard(CODE_PREFIX .. toHex(HttpService:JSONEncode(clip)), "mã build")
+end
+
+local function importCode(raw)
+    if gone then
+        return
+    end
+    local data = readClipboardCode(raw, CODE_PREFIX)
+    if not data or typeof(data.items) ~= "table" then
+        notify("không phải mã build hợp lệ", "Warning")
         return
     end
     clip = data
@@ -982,6 +1179,240 @@ local function importCode(raw)
         rebuildGhosts()
     end
     notify("đã nhập " .. #data.items .. " máy", "Success")
+end
+
+-- Settings: Graphyte's own config. Every element here is registered with a save key.
+local REG = {}
+local function reg(key, handle, kind)
+    table.insert(REG, { key = key, h = handle, kind = kind or "v" })
+end
+
+local function gatherConfig()
+    local data = {}
+    for _, e in ipairs(REG) do
+        local ok, v = pcall(function()
+            return e.h.Get()
+        end)
+        if ok and v ~= nil then
+            if e.kind == "k" then
+                data[e.key] = v.Name
+            else
+                data[e.key] = v
+            end
+        end
+    end
+    return data
+end
+
+local function applyConfigData(data)
+    for _, e in ipairs(REG) do
+        local v = data[e.key]
+        if v ~= nil then
+            pcall(function()
+                if e.kind == "k" then
+                    local kc = Enum.KeyCode[tostring(v)]
+                    if kc then
+                        e.h.Set(kc)
+                    end
+                else
+                    e.h.Set(v)
+                end
+            end)
+        end
+    end
+end
+
+local function readAutoload()
+    if typeof(isfile) ~= "function" or typeof(readfile) ~= "function" or not isfile(AUTOLOAD_PATH) then
+        return nil
+    end
+    local ok, name = pcall(readfile, AUTOLOAD_PATH)
+    if ok and typeof(name) == "string" and name ~= "" then
+        return name
+    end
+    return nil
+end
+
+local function refreshCfgLabel()
+    if not H.cfgLabel then
+        return
+    end
+    H.cfgLabel:Set("đang dùng: " .. (currentCfg or "chưa có") .. " | tự động nạp: " .. (readAutoload() or "không"))
+end
+
+local function cfgNameNow()
+    local n = H.cfgName and H.cfgName.Get() or ""
+    if n == nil or n == "" then
+        return "default"
+    end
+    return (string.gsub(n, "[\\/:*?\"<>|]", ""))
+end
+
+local function saveConfigFile()
+    if gone then
+        return
+    end
+    if typeof(writefile) ~= "function" then
+        notify("executor này không có writefile", "Error")
+        return
+    end
+    local name = cfgNameNow()
+    ensureDir(CONFIG_DIR)
+    local ok, err = pcall(writefile, CONFIG_DIR .. "/" .. name .. ".json", HttpService:JSONEncode(gatherConfig()))
+    if not ok then
+        notify("lưu lỗi: " .. tostring(err), "Error")
+        return
+    end
+    currentCfg = name
+    refreshCfgLabel()
+    notify("đã lưu cấu hình " .. name, "Success")
+end
+
+local function loadConfigFile()
+    if gone then
+        return
+    end
+    local name = cfgNameNow()
+    local path = CONFIG_DIR .. "/" .. name .. ".json"
+    if typeof(isfile) ~= "function" or not isfile(path) then
+        notify("không có cấu hình " .. name, "Warning")
+        return
+    end
+    local ok, data = pcall(function()
+        return HttpService:JSONDecode(readfile(path))
+    end)
+    if not ok or typeof(data) ~= "table" then
+        notify("cấu hình " .. name .. " bị hỏng", "Error")
+        return
+    end
+    applyConfigData(data)
+    currentCfg = name
+    refreshCfgLabel()
+    notify("đã nạp cấu hình " .. name, "Success")
+end
+
+local function setAutoload()
+    if gone then
+        return
+    end
+    local name = cfgNameNow()
+    ensureDir("HawkTokaiLib/Graphyte")
+    if typeof(writefile) == "function" then
+        pcall(writefile, AUTOLOAD_PATH, name)
+    end
+    refreshCfgLabel()
+    notify("sẽ tự nạp cấu hình " .. name .. " khi chạy", "Success")
+end
+
+local function clearAutoload()
+    if gone then
+        return
+    end
+    if typeof(delfile) == "function" and typeof(isfile) == "function" and isfile(AUTOLOAD_PATH) then
+        pcall(delfile, AUTOLOAD_PATH)
+    end
+    refreshCfgLabel()
+    notify("đã bỏ tự động nạp")
+end
+
+local function exportConfigCode()
+    if gone then
+        return
+    end
+    Window:CopyToClipboard(CFG_PREFIX .. toHex(HttpService:JSONEncode(gatherConfig())), "cấu hình")
+end
+
+local function importConfigCode(raw)
+    if gone then
+        return
+    end
+    local data = readClipboardCode(raw, CFG_PREFIX)
+    if not data then
+        notify("không phải mã cấu hình hợp lệ", "Warning")
+        return
+    end
+    applyConfigData(data)
+    notify("đã nhập cấu hình từ mã", "Success")
+end
+
+-- Hub-wide look. Only changes when the player picks it.
+local THEMES = {
+    Carbon = {
+        Background = Color3.fromRGB(18, 18, 22),
+        Surface = Color3.fromRGB(26, 26, 32),
+        Surface2 = Color3.fromRGB(34, 34, 41),
+        Surface3 = Color3.fromRGB(44, 44, 53),
+        Stroke = Color3.fromRGB(60, 60, 72),
+        StrokeHover = Color3.fromRGB(88, 88, 104),
+        Accent = Color3.fromRGB(255, 170, 60),
+        AccentDark = Color3.fromRGB(22, 20, 18),
+        Text = Color3.fromRGB(236, 236, 242),
+        Muted = Color3.fromRGB(148, 148, 160),
+        Success = Color3.fromRGB(96, 222, 140),
+        Warning = Color3.fromRGB(255, 200, 90),
+        Error = Color3.fromRGB(255, 100, 100),
+    },
+    ["Frosted Glass"] = {
+        Background = Color3.fromRGB(232, 237, 246),
+        Surface = Color3.fromRGB(244, 247, 252),
+        Surface2 = Color3.fromRGB(226, 232, 243),
+        Surface3 = Color3.fromRGB(206, 214, 230),
+        Stroke = Color3.fromRGB(186, 196, 216),
+        StrokeHover = Color3.fromRGB(140, 156, 188),
+        Accent = Color3.fromRGB(88, 138, 255),
+        AccentDark = Color3.fromRGB(246, 248, 252),
+        Text = Color3.fromRGB(24, 26, 36),
+        Muted = Color3.fromRGB(92, 100, 118),
+        Success = Color3.fromRGB(28, 150, 86),
+        Warning = Color3.fromRGB(190, 120, 18),
+        Error = Color3.fromRGB(200, 48, 58),
+    },
+}
+
+local function applyTheme(name)
+    if gone then
+        return
+    end
+    local palette = THEMES[name]
+    if not palette then
+        return
+    end
+    local ok, err = pcall(function()
+        Library:SetTheme(palette)
+    end)
+    if not ok then
+        notify("không đổi được theme: " .. tostring(err), "Error")
+    end
+end
+
+local function applyFont(name)
+    if gone or not name then
+        return
+    end
+    pcall(function()
+        Library:SetFont(name)
+    end)
+end
+
+local function fontOptions()
+    local out = {}
+    for _, n in ipairs(Library.FontOrder or {}) do
+        table.insert(out, tostring(n))
+    end
+    if #out == 0 then
+        table.insert(out, "None")
+    end
+    return out
+end
+
+local function setGlass(on)
+    if gone then
+        return
+    end
+    pcall(function()
+        Window:SetTransparent(on)
+        Window:SetBlur(on and 12 or 0)
+    end)
 end
 
 -- Movement and visuals
@@ -999,6 +1430,14 @@ local function restoreCollide()
         end
     end
     originalCollide = {}
+end
+
+local function setGlobalCollideOff(char)
+    for _, p in ipairs(char:GetDescendants()) do
+        if p:IsA("BasePart") then
+            collideSet(p, false)
+        end
+    end
 end
 
 -- Hides the Pollution parts under Plots, their emitters and their gui. Local only.
@@ -1111,14 +1550,6 @@ local function machineCountText()
     return total .. " máy: " .. table.concat(parts, ", ")
 end
 
-local function setGlobalCollideOff(char)
-    for _, p in ipairs(char:GetDescendants()) do
-        if p:IsA("BasePart") then
-            collideSet(p, false)
-        end
-    end
-end
-
 -- PC mouse: click adds to the selection, drag box-selects, Ctrl removes, click in paste mode pastes.
 local downAt = nil
 local dragSelecting = false
@@ -1189,7 +1620,7 @@ end
 
 -- Phone: a tap on a machine acts by the "Khi chạm" choice; in paste mode a tap moves the ghost.
 local function onTap(pos, processed)
-    if processed then
+    if processed or gone then
         return
     end
     local cam = WS.CurrentCamera
@@ -1214,6 +1645,37 @@ local function onTap(pos, processed)
     end
 end
 
+-- Gỡ: stops everything Graphyte started and puts the game back. The tab stays, and every action does nothing.
+local function unloadGraphyte(quiet)
+    if gone then
+        return
+    end
+    gone = true
+    for _, c in ipairs(conns) do
+        c:Disconnect()
+    end
+    exitPaste()
+    clearSel()
+    restoreCollide()
+    setPollution(false)
+    setDecorations(false)
+    setFps(false)
+    clearNameTags()
+    Lighting.GlobalShadows = origShadows
+    local char = LP.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if hum and origWalk then
+        hum.WalkSpeed = origWalk
+    end
+    selFolder:Destroy()
+    ghostFolder:Destroy()
+    nameFolder:Destroy()
+    boxGui:Destroy()
+    if not quiet then
+        notify("đã gỡ Graphyte. đóng hub rồi chạy lại để bật", "Warning")
+    end
+end
+
 -- Tabs. One tab "Graphyte" with sub tabs. Nothing is added to any other tab.
 local Main = Window:CreateTab({ Name = "Graphyte", Icon = "crosshair" })
 local tGuide = Main:CreateSubTab({ Name = "Hướng dẫn" })
@@ -1223,13 +1685,13 @@ local tEdit = Main:CreateSubTab({ Name = "Sửa" })
 local tLibrary = Main:CreateSubTab({ Name = "Thư viện" })
 local tMove = Main:CreateSubTab({ Name = "Di chuyển" })
 local tMisc = Main:CreateSubTab({ Name = "Khác" })
-local tKeys = Main:CreateSubTab({ Name = "Phím" })
+local tSettings = Main:CreateSubTab({ Name = "Cài đặt" })
 
 -- Hướng dẫn
 local gStart = tGuide:CreateGroupbox({ Name = "Bắt đầu", Side = "Left" })
 gStart:CreateParagraph({
     Title = "Ở đâu",
-    Content = "Mọi thứ nằm trong tab Graphyte. Mỗi nhóm chức năng là một tab nhỏ phía trên.",
+    Content = "Mọi thứ nằm trong tab Graphyte. Mỗi nhóm chức năng là một tab nhỏ phía trên. Lưu cấu hình và phím tắt nằm ở Cài đặt.",
 })
 gStart:CreateParagraph({
     Title = "Trên PC",
@@ -1242,7 +1704,7 @@ gStart2:CreateParagraph({
 })
 gStart2:CreateParagraph({
     Title = "Không đụng vào",
-    Content = "Graphyte không đổi Cài đặt, theme, config, phím ẩn hub hay các tab khác. Tắt từng tính năng bằng công tắc. Đóng hub là tắt hẳn Graphyte.",
+    Content = "Graphyte không đổi Cài đặt, config, phím ẩn hub hay các tab khác của hub. Theme, font và kính chỉ đổi khi He bấm, vì chúng đổi cả hub. Gỡ Graphyte trong Cài đặt là tắt hết.",
 })
 
 -- Chọn
@@ -1309,7 +1771,7 @@ gMove:CreateButton({ Name = "Dời lên", Callback = function() moveSelected(ste
 gMove:CreateButton({ Name = "Dời xuống", Callback = function() moveSelected(stepVec(0, -1, 0)) end })
 local gUndo = tEdit:CreateGroupbox({ Name = "Hoàn tác", Side = "Right" })
 gUndo:CreateButton({ Name = "Hoàn tác lần cuối", Callback = undoLast })
-gUndo:CreateLabel("giữ 30 thao tác: dán, xoá, thay, dời.")
+gUndo:CreateLabel("giữ 30 thao tác: dán, xoá, thay, dời. dời máy cũng nối lại dây và ống của các máy đã dời.")
 
 -- Thư viện
 loadBuilds()
@@ -1376,7 +1838,7 @@ H.noPollutionOn = gLook:CreateToggle({
         setPollution(v == true)
     end,
 })
-gLook:CreateToggle({
+H.fpsOn = gLook:CreateToggle({
     Name = "Tiết kiệm FPS",
     CurrentValue = false,
     Callback = function(v)
@@ -1406,17 +1868,96 @@ H.antiAfkOn = gSafe:CreateToggle({ Name = "Chống AFK", CurrentValue = true })
 H.anonymousOn = gSafe:CreateToggle({ Name = "Ẩn tiền trên thống kê", CurrentValue = false })
 H.autoRejoinOn = gSafe:CreateToggle({ Name = "Tự vào lại khi lỗi", CurrentValue = false })
 
--- Phím (PC)
-local gKeys = tKeys:CreateGroupbox({ Name = "Phím tắt (PC)", Side = "Left" })
-gKeys:CreateKeybind({ Name = "Sao chép", CurrentKeybind = "C", Callback = copySelected })
-gKeys:CreateKeybind({ Name = "Bật / tắt dán", CurrentKeybind = "V", Callback = togglePaste })
-gKeys:CreateKeybind({ Name = "Xoay 90 độ", CurrentKeybind = "R", Callback = rotateStep })
-gKeys:CreateKeybind({ Name = "Huỷ dán", CurrentKeybind = "E", Callback = exitPaste })
-gKeys:CreateKeybind({ Name = "Chọn tất cả", CurrentKeybind = "Q", Callback = selectAllBuildings })
-gKeys:CreateKeybind({ Name = "Bỏ chọn", CurrentKeybind = "X", Callback = clearAndNotify })
-gKeys:CreateKeybind({ Name = "Xoá nhanh", CurrentKeybind = "Delete", Callback = deleteSelected })
-gKeys:CreateKeybind({ Name = "Hoàn tác", CurrentKeybind = "Z", Callback = undoLast })
-local gStats = tKeys:CreateGroupbox({ Name = "Thống kê", Side = "Right" })
+-- Cài đặt: Graphyte's own config, keys, look, stats, unload
+local gCfg = tSettings:CreateGroupbox({ Name = "Cấu hình Graphyte", Side = "Left" })
+H.cfgName = gCfg:CreateInput({ Name = "Tên cấu hình", PlaceholderText = "default" })
+gCfg:CreateButton({ Name = "Lưu cấu hình", Callback = saveConfigFile })
+gCfg:CreateButton({ Name = "Nạp cấu hình", Callback = loadConfigFile })
+gCfg:CreateButton({ Name = "Tự nạp cấu hình này khi chạy", Callback = setAutoload })
+gCfg:CreateButton({ Name = "Bỏ tự nạp", Callback = clearAutoload })
+gCfg:CreateButton({ Name = "Chép cấu hình thành mã", Callback = exportConfigCode })
+H.cfgCode = gCfg:CreateInput({ Name = "Mã cấu hình", PlaceholderText = "GXC1:..." })
+gCfg:CreateButton({
+    Name = "Nhập mã cấu hình (ô trên, hoặc clipboard)",
+    Callback = function()
+        importConfigCode(H.cfgCode.Get())
+    end,
+})
+H.cfgLabel = gCfg:CreateLabel("chưa có cấu hình nào")
+
+local gKeys = tSettings:CreateGroupbox({ Name = "Phím tắt (PC)", Side = "Right" })
+H.kCopy = gKeys:CreateKeybind({ Name = "Sao chép", CurrentKeybind = "C", Callback = copySelected })
+H.kPaste = gKeys:CreateKeybind({ Name = "Bật / tắt dán", CurrentKeybind = "V", Callback = togglePaste })
+H.kRotate = gKeys:CreateKeybind({ Name = "Xoay 90 độ", CurrentKeybind = "R", Callback = rotateStep })
+H.kCancel = gKeys:CreateKeybind({ Name = "Huỷ dán", CurrentKeybind = "E", Callback = exitPaste })
+H.kSelectAll = gKeys:CreateKeybind({ Name = "Chọn tất cả", CurrentKeybind = "Q", Callback = selectAllBuildings })
+H.kClear = gKeys:CreateKeybind({ Name = "Bỏ chọn", CurrentKeybind = "X", Callback = clearAndNotify })
+H.kDelete = gKeys:CreateKeybind({ Name = "Xoá nhanh", CurrentKeybind = "Delete", Callback = deleteSelected })
+H.kUndo = gKeys:CreateKeybind({ Name = "Hoàn tác", CurrentKeybind = "Z", Callback = undoLast })
+
+-- Register what a config saves. Only Graphyte's own elements, never the hub's.
+reg("pasteAfterCopy", H.pasteAfterCopy)
+reg("deselectAfterCopy", H.deselectAfterCopy)
+reg("keepPasting", H.keepPasting)
+reg("autoBuy", H.autoBuy)
+reg("autoConnect", H.autoConnect)
+reg("placeSpeed", H.placeSpeed)
+reg("gridSnap", H.gridSnap)
+reg("tapMode", H.tapMode)
+reg("radius", H.radiusSlider)
+reg("moveStep", H.moveStepSlider)
+reg("walkOn", H.walkOn)
+reg("walkSpeed", H.walkSpeed)
+reg("flyOn", H.flyOn)
+reg("flySpeed", H.flySpeed)
+reg("flyUpOn", H.flyUpOn)
+reg("flyDownOn", H.flyDownOn)
+reg("noclipOn", H.noclipOn)
+reg("infJumpOn", H.infJumpOn)
+reg("antiFlingOn", H.antiFlingOn)
+reg("noPollutionOn", H.noPollutionOn)
+reg("fpsOn", H.fpsOn)
+reg("hideDecoOn", H.hideDecoOn)
+reg("showNamesOn", H.showNamesOn)
+reg("antiAfkOn", H.antiAfkOn)
+reg("anonymousOn", H.anonymousOn)
+reg("autoRejoinOn", H.autoRejoinOn)
+reg("kCopy", H.kCopy, "k")
+reg("kPaste", H.kPaste, "k")
+reg("kRotate", H.kRotate, "k")
+reg("kCancel", H.kCancel, "k")
+reg("kSelectAll", H.kSelectAll, "k")
+reg("kClear", H.kClear, "k")
+reg("kDelete", H.kDelete, "k")
+reg("kUndo", H.kUndo, "k")
+
+local gLookHub = tSettings:CreateGroupbox({ Name = "Giao diện (cả hub)", Side = "Left" })
+gLookHub:CreateLabel("theme, font và kính đổi cả hub. chỉ đổi khi He chọn.")
+gLookHub:CreateDropdown({
+    Name = "Theme",
+    Options = { "Carbon", "Frosted Glass" },
+    Callback = function(v)
+        applyTheme(v)
+    end,
+})
+gLookHub:CreateDropdown({
+    Name = "Font",
+    Options = fontOptions(),
+    Searchable = true,
+    MaxRows = 8,
+    Callback = function(v)
+        applyFont(v)
+    end,
+})
+gLookHub:CreateToggle({
+    Name = "Kính mờ (trong suốt + làm mờ nền)",
+    CurrentValue = false,
+    Callback = function(v)
+        setGlass(v == true)
+    end,
+})
+
+local gStats = tSettings:CreateGroupbox({ Name = "Thống kê", Side = "Right" })
 H.statusMoney = gStats:CreateStatus({
     Name = "Tiền",
     Style = "Row",
@@ -1456,6 +1997,15 @@ H.statusBuilder = gStats:CreateStatus({
     end,
 })
 H.labelMachines = gStats:CreateLabel({ Text = "đang đếm...", Update = machineCountText, UpdateRate = 2 })
+
+local gGone = tSettings:CreateGroupbox({ Name = "Gỡ", Side = "Right" })
+gGone:CreateButton({
+    Name = "Gỡ Graphyte (tắt hết)",
+    Style = "Danger",
+    Callback = function()
+        unloadGraphyte(false)
+    end,
+})
 
 -- Loops and input. Connected after the tabs, because the handles above are filled in by then.
 local statTimer, pollTimer, nameTimer = 0, 0, 0
@@ -1593,7 +2143,7 @@ track(GuiService.ErrorMessageChanged:Connect(function(msg)
 end))
 
 track(UIS.InputBegan:Connect(function(input, gp)
-    if gp or touchOnly() or input.UserInputType ~= Enum.UserInputType.MouseButton1 then
+    if gp or gone or touchOnly() or input.UserInputType ~= Enum.UserInputType.MouseButton1 then
         return
     end
     onMouseDown()
@@ -1613,30 +2163,29 @@ end))
 
 track(UIS.TouchTapInWorld:Connect(onTap))
 
--- Only Graphyte's own loops, connections and game changes are undone here. The hub is not touched.
+-- When the hub closes, Graphyte undoes its own changes. The hub itself is not touched.
 Window:OnUnload(function()
+    unloadGraphyte(true)
     env.GraphyteStop = nil
-    for _, c in ipairs(conns) do
-        c:Disconnect()
-    end
-    exitPaste()
-    clearSel()
-    restoreCollide()
-    setPollution(false)
-    setDecorations(false)
-    setFps(false)
-    clearNameTags()
-    Lighting.GlobalShadows = origShadows
-    local char = LP.Character
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
-    if hum and origWalk then
-        hum.WalkSpeed = origWalk
-    end
-    selFolder:Destroy()
-    ghostFolder:Destroy()
-    nameFolder:Destroy()
-    boxGui:Destroy()
 end)
 
 env.GraphyteStop = true
+refreshCfgLabel()
+
+-- Load the config that was set to load automatically, if any.
+local autoName = readAutoload()
+if autoName then
+    currentCfg = autoName
+    local path = CONFIG_DIR .. "/" .. autoName .. ".json"
+    if typeof(isfile) == "function" and isfile(path) then
+        local ok, data = pcall(function()
+            return HttpService:JSONDecode(readfile(path))
+        end)
+        if ok and typeof(data) == "table" then
+            applyConfigData(data)
+        end
+    end
+    refreshCfgLabel()
+end
+
 notify("sẵn sàng. vào tab Graphyte, mục Hướng dẫn", "Success")
