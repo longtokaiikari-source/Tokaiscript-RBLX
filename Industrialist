@@ -1,17 +1,35 @@
--- Graphyte | Industrialist, on HawkTokaiLib (Source.luau + addons/Config.luau).
--- Executor script. The game's own remotes, from the dump:
+-- Graphyte | Industrialist, as a tab in your HawkTokaiLib window.
+-- Hub already open: a "Graphyte" tab is added to it. Nothing else in the hub is touched.
+-- No hub open: a window with only Graphyte opens, with the library's normal Home tab.
+-- Not touched: your other tabs, your Settings tab, themes, configs, the hide key.
+-- No element has a Flag, so the hub's configs neither save nor overwrite Graphyte.
+-- PC: mouse and keys. Phone: taps and buttons (keybinds are PC only).
+-- Running it again in the same session does nothing.
+-- Game remotes, from the dump:
 --   PlacementSystem.PlaceBind  InvokeServer(def, cframe, nil, autobuy, true, autoConnect), false = failed
 --   PlacementSystem.Delete     FireServer(model) or FireServer({models})
 -- A machine is Workspace.Plots.<Category>.<model> with attribute "Name" = building def name.
 -- Wires and pipes: paste runs the game's own auto connect, so adjacent connectors re-link.
 -- The source routing is not copied.
--- Local copy of the library instead of the repo: loadstring(readfile("HawkTokaiLib/Source.luau"))()
 
 local LIB_URL = "https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/refs/heads/main/Source.luau"
-local CONFIG_URL = "https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/refs/heads/main/addons/Config.luau"
 
-local HawkTokaiLib = loadstring(game:HttpGet(LIB_URL))()
-loadstring(game:HttpGet(CONFIG_URL))()(HawkTokaiLib) -- configs, the config manager, share codes
+local env = (getgenv and getgenv()) or _G
+if env.GraphyteStop then
+    warn("[Graphyte] already running in this session")
+    return
+end
+
+-- Reuse the library that is already on screen. Loading Source.luau again would destroy that copy.
+local Library = env.HawkTokaiLibInstance
+if type(Library) ~= "table" or type(Library.Windows) ~= "table" then
+    Library = loadstring(game:HttpGet(LIB_URL))()
+end
+
+local Window = Library.Windows[#Library.Windows]
+if not Window or Window._destroyed then
+    Window = Library:CreateWindow({ Name = "Graphyte | Industrialist" })
+end
 
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
@@ -36,55 +54,8 @@ local DeleteRemote = PS:WaitForChild("Delete")
 local Money = RS:WaitForChild("Money")
 local Plots = WS:WaitForChild("Plots")
 
--- Palettes for the theme manager. "Frosted Glass" is the light palette; the glass effect
--- (see-through window + blur) is the toggle under Interface > Look.
-HawkTokaiLib.ThemePresets.Carbon = {
-    Background = Color3.fromRGB(18, 18, 22),
-    Surface = Color3.fromRGB(26, 26, 32),
-    Surface2 = Color3.fromRGB(34, 34, 41),
-    Surface3 = Color3.fromRGB(44, 44, 53),
-    Stroke = Color3.fromRGB(60, 60, 72),
-    StrokeHover = Color3.fromRGB(88, 88, 104),
-    Accent = Color3.fromRGB(255, 170, 60),
-    AccentDark = Color3.fromRGB(22, 20, 18),
-    Text = Color3.fromRGB(236, 236, 242),
-    Muted = Color3.fromRGB(148, 148, 160),
-    Success = Color3.fromRGB(96, 222, 140),
-    Warning = Color3.fromRGB(255, 200, 90),
-    Error = Color3.fromRGB(255, 100, 100),
-}
-HawkTokaiLib.ThemePresets["Frosted Glass"] = {
-    Background = Color3.fromRGB(232, 237, 246),
-    Surface = Color3.fromRGB(244, 247, 252),
-    Surface2 = Color3.fromRGB(226, 232, 243),
-    Surface3 = Color3.fromRGB(206, 214, 230),
-    Stroke = Color3.fromRGB(186, 196, 216),
-    StrokeHover = Color3.fromRGB(140, 156, 188),
-    Accent = Color3.fromRGB(88, 138, 255),
-    AccentDark = Color3.fromRGB(246, 248, 252),
-    Text = Color3.fromRGB(24, 26, 36),
-    Muted = Color3.fromRGB(92, 100, 118),
-    Success = Color3.fromRGB(28, 150, 86),
-    Warning = Color3.fromRGB(190, 120, 18),
-    Error = Color3.fromRGB(200, 48, 58),
-}
-HawkTokaiLib:SetDefaultTheme("Carbon")
-
-local Window = HawkTokaiLib:CreateWindow({
-    Name = "Graphyte | Industrialist",
-    LoadingSubtitle = "copy, paste, build",
-    ToggleUIKeybind = "Insert",
-    ConfigurationSaving = { FolderName = "HawkTokaiLib/Graphyte" },
-    Backdrop = { Weather = "None" },
-    Home = false,
-})
-
--- Element handles. The tabs are built further down and fill these in; the functions read them at run time.
-local placeSpeed, gridSnap, keepPasting, autoBuy, autoConnect, pasteAfterCopy, deselectAfterCopy
-local buildInput, buildDropdown, codeInput, replaceDropdown
-local walkOn, walkSpeed, flyOn, flySpeed, noclipOn, infJumpOn, antiFlingOn
-local noPollutionOn, antiAfkOn, anonymousOn, autoRejoinOn
-local statusMoney, statusSelected, statusClipboard, statusBuilder
+-- Element handles, filled in while the tabs are built. Functions read them as H.<name> at run time.
+local H = {}
 
 local conns = {}
 local function track(conn)
@@ -93,12 +64,14 @@ local function track(conn)
 end
 
 -- State
-local clip = nil -- {items = {{cat, name, rel = {12 numbers}}}}; rel is relative to the group centroid
+local clip = nil -- {items = {{cat, name, rel = {12 numbers}}}}; rel is relative to the group centre
 local pasting = false
 local pasteBusy = false
 local rot = 0
 local ghosts = {} -- {model, relCF}
-local status = "idle"
+local aimPos = nil -- phone: where the ghost sits (set by a tap in paste mode); nil = screen centre
+local lastTap = nil -- last machine tapped, used by "select nearby"
+local status = "rảnh"
 local undoStack = {}
 local selected = {} -- building -> Highlight, or false above the highlight cap
 local selCount = 0
@@ -108,12 +81,14 @@ local originalCollide = {} -- part -> CanCollide before we touched it
 local origWalk = nil
 local origShadows = Lighting.GlobalShadows
 local rejoining = false
+local nameTags = {} -- building -> BillboardGui
 local DRAG_PX = 6
 local HIGHLIGHT_LIMIT = 200
+local NAME_CAP = 400
 local CODE_PREFIX = "MTC1:"
-local BUILD_DIR = "HawkTokaiLib/GraphyteBuilds" -- own folder, so Reset on the config manager does not wipe builds
+local BUILD_DIR = "HawkTokaiLib/GraphyteBuilds"
 
--- Scene folders and the drag box
+-- Scene folders and the PC drag box
 local selFolder = Instance.new("Folder")
 selFolder.Name = "MTC_Selection"
 selFolder.Parent = WS
@@ -121,6 +96,10 @@ selFolder.Parent = WS
 local ghostFolder = Instance.new("Folder")
 ghostFolder.Name = "MTC_Ghosts"
 ghostFolder.Parent = WS
+
+local nameFolder = Instance.new("Folder")
+nameFolder.Name = "MTC_Names"
+nameFolder.Parent = WS
 
 local boxGui = Instance.new("ScreenGui")
 boxGui.Name = "MTC_Box"
@@ -142,6 +121,40 @@ dragStroke.Parent = dragBox
 -- Helpers
 local function notify(text, kind)
     Window:Notify({ Title = "Graphyte", Content = tostring(text), Type = kind or "Info", Duration = 2.5 })
+end
+
+-- Phone or tablet without a mouse. The library sets Library.Touch for the same case.
+local function touchOnly()
+    if Library.Touch == true then
+        return true
+    end
+    return UIS.TouchEnabled and not UIS.MouseEnabled
+end
+
+local function rayCast(ray)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local ignore = { ghostFolder, selFolder, nameFolder }
+    if LP.Character then
+        table.insert(ignore, LP.Character)
+    end
+    params.FilterDescendantsInstances = ignore
+    return WS:Raycast(ray.Origin, ray.Direction * 2000, params)
+end
+
+-- Where a paste goes: the mouse on PC, the last tap or the screen centre on a phone.
+local function aimPoint()
+    if touchOnly() then
+        if aimPos then
+            return aimPos
+        end
+        local cam = WS.CurrentCamera
+        local vs = cam.ViewportSize
+        local res = rayCast(cam:ViewportPointToRay(vs.X / 2, vs.Y / 2))
+        return res and res.Position or nil
+    end
+    local hit = Mouse.Hit
+    return hit and hit.Position or nil
 end
 
 local function pivotOf(inst)
@@ -214,6 +227,32 @@ local function allBuildingNames()
     return names
 end
 
+local function allBuildings()
+    local out = {}
+    for _, cat in ipairs(Plots:GetChildren()) do
+        for _, b in ipairs(cat:GetChildren()) do
+            if b:GetAttribute("Name") ~= nil then
+                table.insert(out, b)
+            end
+        end
+    end
+    return out
+end
+
+-- Machine types that are on the plot right now, for the type dropdown.
+local function typeOptions()
+    local seen, list = {}, {}
+    for _, b in ipairs(allBuildings()) do
+        local n = b:GetAttribute("Name")
+        if n ~= nil and not seen[n] then
+            seen[n] = true
+            table.insert(list, tostring(n))
+        end
+    end
+    table.sort(list)
+    return list
+end
+
 -- Selection
 local function addSel(b)
     if selected[b] ~= nil then
@@ -253,7 +292,7 @@ end
 
 local function clearAndNotify()
     clearSel()
-    notify("selection cleared")
+    notify("bỏ chọn hết")
 end
 
 local function selectedList()
@@ -274,26 +313,78 @@ local function prune()
     end
 end
 
-local function allBuildings()
-    local out = {}
-    for _, cat in ipairs(Plots:GetChildren()) do
-        for _, b in ipairs(cat:GetChildren()) do
-            if b:GetAttribute("Name") ~= nil then
-                table.insert(out, b)
-            end
-        end
-    end
-    return out
-end
-
 local function selectAllBuildings()
     for _, b in ipairs(allBuildings()) do
         addSel(b)
     end
-    notify("selected " .. selCount .. (selCount >= HIGHLIGHT_LIMIT and " (highlights capped)" or ""))
+    notify("đã chọn " .. selCount .. " máy" .. (selCount >= HIGHLIGHT_LIMIT and " (không hiện viền hết)" or ""))
 end
 
--- Ghosts and paste position
+local function selectType()
+    local t = H.typeDrop.Get()
+    if t == nil then
+        notify("chọn một loại máy trước", "Warning")
+        return
+    end
+    local count = 0
+    for _, b in ipairs(allBuildings()) do
+        if b:GetAttribute("Name") == t then
+            addSel(b)
+            count += 1
+        end
+    end
+    notify("đã chọn " .. count .. " máy loại " .. t, "Success")
+end
+
+local function refreshTypeList()
+    H.typeDrop.Refresh(typeOptions(), false, true)
+    notify("đã làm mới danh sách loại")
+end
+
+local function selectNear()
+    if not lastTap or not lastTap.Parent then
+        notify("chạm một máy trước", "Warning")
+        return
+    end
+    local center = pivotOf(lastTap)
+    if not center then
+        return
+    end
+    local r = H.radiusSlider.Value
+    local count = 0
+    for _, b in ipairs(allBuildings()) do
+        local p = pivotOf(b)
+        if p and (p.Position - center.Position).Magnitude <= r then
+            addSel(b)
+            count += 1
+        end
+    end
+    notify("đã chọn " .. count .. " máy quanh điểm chạm", "Success")
+end
+
+local function goToSelection()
+    local list = selectedList()
+    if #list == 0 then
+        notify("chọn máy trước", "Warning")
+        return
+    end
+    local sum, n = Vector3.zero, 0
+    for _, b in ipairs(list) do
+        local p = pivotOf(b)
+        if p then
+            sum += p.Position
+            n += 1
+        end
+    end
+    local root = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+    if n == 0 or not root then
+        notify("chưa có nhân vật", "Warning")
+        return
+    end
+    root.CFrame = CFrame.new(sum / n + Vector3.new(0, 8, 0))
+end
+
+-- Ghosts and paste
 local function stripGhost(g)
     for _, d in ipairs(g:GetDescendants()) do
         if d:IsA("Script") or d:IsA("LocalScript") or d:IsA("ProximityPrompt") or d:IsA("ClickDetector") then
@@ -334,17 +425,17 @@ end
 local function exitPaste()
     pasting = false
     rebuildGhosts()
-    status = "idle"
+    status = "rảnh"
 end
 
 local function enterPaste()
     if not clip or #clip.items == 0 then
-        notify("clipboard is empty, copy something first", "Warning")
+        notify("clipboard trống, sao chép máy trước", "Warning")
         return
     end
     pasting = true
     rebuildGhosts()
-    status = "previewing"
+    status = "đang dán"
 end
 
 local function togglePaste()
@@ -359,16 +450,16 @@ local function rotateStep()
     rot = (rot + 90) % 360
 end
 
--- Grid-snapped paste origin at the mouse hit, with the current rotation.
+-- Grid-snapped paste origin at the aim point, with the current rotation.
 local function basePoint()
-    local hit = Mouse.Hit
-    if not hit then
+    local p = aimPoint()
+    if not p then
         return nil
     end
-    local g = math.max(gridSnap.Value, 1)
-    local x = math.floor(hit.X / g + 0.5) * g
-    local z = math.floor(hit.Z / g + 0.5) * g
-    return CFrame.new(x, hit.Y, z) * CFrame.Angles(0, math.rad(rot), 0)
+    local g = math.max(H.gridSnap.Value, 1)
+    local x = math.floor(p.X / g + 0.5) * g
+    local z = math.floor(p.Z / g + 0.5) * g
+    return CFrame.new(x, p.Y, z) * CFrame.Angles(0, math.rad(rot), 0)
 end
 
 -- Undo helpers
@@ -382,6 +473,23 @@ end
 local function waitGone(b, timeout)
     local t0 = os.clock()
     while b.Parent and os.clock() - t0 < timeout do
+        task.wait(0.05)
+    end
+end
+
+local function waitAllGone(list, timeout)
+    local t0 = os.clock()
+    while os.clock() - t0 < timeout do
+        local any = false
+        for _, b in ipairs(list) do
+            if b.Parent then
+                any = true
+                break
+            end
+        end
+        if not any then
+            return
+        end
         task.wait(0.05)
     end
 end
@@ -403,7 +511,6 @@ local function findPlaced(cat, name, cf)
     return best
 end
 
--- Paste
 local function pasteNow()
     if not (pasting and clip) or pasteBusy then
         return
@@ -412,15 +519,15 @@ local function pasteNow()
     if not base then
         return
     end
-    local speed = math.clamp(placeSpeed.Value, 1, 32)
-    local doBuy = autoBuy.Value == true
-    local doConnect = autoConnect.Value == true
+    local speed = math.clamp(H.placeSpeed.Value, 1, 32)
+    local doBuy = H.autoBuy.Value == true
+    local doConnect = H.autoConnect.Value == true
     local jobs = {}
     for _, it in ipairs(clip.items) do
         table.insert(jobs, { cat = it.cat, name = it.name, cf = base * CFrame.new(table.unpack(it.rel)) })
     end
     pasteBusy = true
-    status = "placing"
+    status = "đang đặt"
     task.spawn(function()
         local done = {}
         local failed = 0
@@ -453,21 +560,30 @@ local function pasteNow()
         if #done > 0 then
             pushUndo({ kind = "paste", items = done })
         end
-        notify("pasted " .. #done .. (failed > 0 and (", failed " .. failed) or ""), failed > 0 and "Warning" or "Success")
+        notify("đã dán " .. #done .. (failed > 0 and (", lỗi " .. failed) or ""), failed > 0 and "Warning" or "Success")
         pasteBusy = false
-        if keepPasting.Value then
-            status = "previewing"
+        if H.keepPasting.Value then
+            status = "đang dán"
         else
             exitPaste()
         end
     end)
 end
 
--- Copy: centroid of the selection is the anchor, every machine is stored relative to it.
+-- Called by the "Place here" button, and by the phone flow after a tap.
+local function placeHere()
+    if not pasting then
+        notify("bật chế độ dán trước", "Warning")
+        return
+    end
+    pasteNow()
+end
+
+-- Copy: the centre of the selection is the anchor, every machine is stored relative to it.
 local function copySelected()
     local list = selectedList()
     if #list == 0 then
-        notify("select machines first", "Warning")
+        notify("chọn máy trước", "Warning")
         return
     end
     local valid = {}
@@ -492,22 +608,22 @@ local function copySelected()
         })
     end
     clip = { items = items }
-    notify("copied " .. #items .. " machines", "Success")
-    if deselectAfterCopy.Value then
+    notify("đã sao chép " .. #items .. " máy", "Success")
+    if H.deselectAfterCopy.Value then
         clearSel()
     end
-    if pasteAfterCopy.Value then
+    if H.pasteAfterCopy.Value then
         enterPaste()
     elseif pasting then
         rebuildGhosts()
     end
 end
 
--- Delete, replace, undo
+-- Delete, replace, move, undo
 local function deleteSelected()
     local list = selectedList()
     if #list == 0 then
-        notify("nothing selected", "Warning")
+        notify("chưa chọn máy", "Warning")
         return
     end
     local recs = {}
@@ -522,29 +638,29 @@ local function deleteSelected()
     for _, b in ipairs(list) do
         removeSel(b)
     end
-    notify("deleted " .. #list, "Success")
+    notify("đã xoá " .. #list .. " máy", "Success")
 end
 
 -- Delete first (the spot is occupied), then place the new type on the same cframe.
 -- If the place fails, the old type goes back on the same cframe.
 local function replaceSelected(typed)
     if typed == nil or typed == "" then
-        notify("pick a building in the Replace list first", "Warning")
+        notify("chọn loại mới trong danh sách trước", "Warning")
         return
     end
     local cat, def = findDefByName(typed)
     if not def then
-        notify("no building named '" .. tostring(typed) .. "'", "Warning")
+        notify("không có máy tên '" .. tostring(typed) .. "'", "Warning")
         return
     end
     local list = selectedList()
     if #list == 0 then
-        notify("nothing selected", "Warning")
+        notify("chưa chọn máy", "Warning")
         return
     end
-    local doBuy = autoBuy.Value == true
-    local doConnect = autoConnect.Value == true
-    status = "replacing"
+    local doBuy = H.autoBuy.Value == true
+    local doConnect = H.autoConnect.Value == true
+    status = "đang thay"
     task.spawn(function()
         for _, b in ipairs(list) do
             if b.Parent then
@@ -572,23 +688,92 @@ local function replaceSelected(typed)
                                 PlaceBind:InvokeServer(oldDef, cf, nil, false, true, doConnect)
                             end)
                         end
-                        notify("replace failed, put the old one back", "Error")
+                        notify("thay lỗi, đã đặt lại máy cũ", "Error")
                     end
                 end
             end
         end
-        status = "idle"
-        notify("replace done", "Success")
+        status = "rảnh"
+        notify("thay xong", "Success")
     end)
+end
+
+-- Moves the selected machines by an offset: delete, then place each one at its new spot.
+-- A machine that cannot be placed goes back where it was.
+local function moveSelected(offset)
+    local list = selectedList()
+    if #list == 0 then
+        notify("chưa chọn máy", "Warning")
+        return
+    end
+    local recs = {}
+    for _, b in ipairs(list) do
+        local p = pivotOf(b)
+        if p then
+            table.insert(recs, {
+                b = b,
+                cat = categoryOf(b),
+                name = b:GetAttribute("Name"),
+                oldCf = p,
+                newCf = p + offset,
+            })
+        end
+    end
+    if #recs == 0 then
+        return
+    end
+    local doBuy = H.autoBuy.Value == true
+    local doConnect = H.autoConnect.Value == true
+    status = "đang dời"
+    task.spawn(function()
+        DeleteRemote:FireServer(list)
+        waitAllGone(list, 3)
+        local moved = {}
+        for _, r in ipairs(recs) do
+            local def = findDef(r.cat, r.name)
+            local ok = false
+            if def then
+                local called, res = pcall(function()
+                    return PlaceBind:InvokeServer(def, r.newCf, nil, doBuy, true, doConnect)
+                end)
+                ok = called and res ~= false
+            end
+            if ok then
+                table.insert(moved, r)
+            elseif def then
+                pcall(function()
+                    PlaceBind:InvokeServer(def, r.oldCf, nil, false, true, doConnect)
+                end)
+            end
+        end
+        if #moved > 0 then
+            pushUndo({ kind = "move", items = moved })
+        end
+        task.wait(0.6)
+        clearSel()
+        for _, r in ipairs(moved) do
+            local b = findPlaced(r.cat, r.name, r.newCf)
+            if b then
+                addSel(b)
+            end
+        end
+        status = "rảnh"
+        notify("đã dời " .. #moved .. " / " .. #recs .. " máy", #moved == #recs and "Success" or "Warning")
+    end)
+end
+
+local function stepVec(ax, ay, az)
+    local s = math.max(H.moveStepSlider.Value, 1)
+    return Vector3.new(ax * s, ay * s, az * s)
 end
 
 local function undoLast()
     local rec = table.remove(undoStack)
     if not rec then
-        notify("nothing to undo", "Warning")
+        notify("không có gì để hoàn tác", "Warning")
         return
     end
-    local doConnect = autoConnect.Value == true
+    local doConnect = H.autoConnect.Value == true
     task.spawn(function()
         if rec.kind == "paste" then
             local found = {}
@@ -601,7 +786,7 @@ local function undoLast()
             if #found > 0 then
                 DeleteRemote:FireServer(found)
             end
-            notify("undo paste: removed " .. #found .. " of " .. #rec.items)
+            notify("hoàn tác dán: đã xoá " .. #found .. " / " .. #rec.items)
         elseif rec.kind == "delete" then
             for _, it in ipairs(rec.items) do
                 local def = findDef(it.cat, it.name)
@@ -611,7 +796,7 @@ local function undoLast()
                     end)
                 end
             end
-            notify("undo delete: restored " .. #rec.items)
+            notify("hoàn tác xoá: đã đặt lại " .. #rec.items .. " máy")
         elseif rec.kind == "replace" then
             local b = findPlaced(rec.newCat, rec.newName, rec.cf)
             if b then
@@ -624,7 +809,28 @@ local function undoLast()
                     PlaceBind:InvokeServer(def, rec.cf, nil, false, true, doConnect)
                 end)
             end
-            notify("undo replace")
+            notify("hoàn tác thay máy")
+        elseif rec.kind == "move" then
+            local found = {}
+            for _, it in ipairs(rec.items) do
+                local b = findPlaced(it.cat, it.name, it.newCf)
+                if b then
+                    table.insert(found, b)
+                end
+            end
+            if #found > 0 then
+                DeleteRemote:FireServer(found)
+                waitAllGone(found, 3)
+            end
+            for _, it in ipairs(rec.items) do
+                local def = findDef(it.cat, it.name)
+                if def then
+                    pcall(function()
+                        PlaceBind:InvokeServer(def, it.oldCf, nil, false, true, doConnect)
+                    end)
+                end
+            end
+            notify("hoàn tác dời máy")
         end
     end)
 end
@@ -670,16 +876,16 @@ local function refreshBuildOptions()
     for i, b in ipairs(builds) do
         table.insert(buildOptions, ("%d. %s"):format(i, tostring(b.name)))
     end
-    if buildDropdown then
-        buildDropdown.Refresh(buildOptions, false, true)
+    if H.buildDropdown then
+        H.buildDropdown.Refresh(buildOptions, false, true)
     end
 end
 
 local function selectedBuildIndex()
-    if not buildDropdown then
+    if not H.buildDropdown then
         return nil
     end
-    local value = buildDropdown.Get()
+    local value = H.buildDropdown.Get()
     if value == nil then
         return nil
     end
@@ -688,7 +894,7 @@ end
 
 local function saveBuild(name)
     if not clip then
-        notify("clipboard is empty", "Warning")
+        notify("clipboard trống", "Warning")
         return
     end
     if name == nil or name == "" then
@@ -697,21 +903,21 @@ local function saveBuild(name)
     table.insert(builds, { name = name, clip = clip })
     saveBuilds()
     refreshBuildOptions()
-    notify("saved build " .. name, "Success")
+    notify("đã lưu build " .. name, "Success")
 end
 
 local function loadSelectedBuild()
     local idx = selectedBuildIndex()
     local b = idx and builds[idx]
     if not b then
-        notify("pick a build first", "Warning")
+        notify("chọn một build trước", "Warning")
         return false
     end
     clip = b.clip
     if pasting then
         rebuildGhosts()
     end
-    notify("loaded " .. tostring(b.name), "Success")
+    notify("đã nạp " .. tostring(b.name), "Success")
     return true
 end
 
@@ -724,13 +930,13 @@ end
 local function deleteSelectedBuild()
     local idx = selectedBuildIndex()
     if not idx then
-        notify("pick a build first", "Warning")
+        notify("chọn một build trước", "Warning")
         return
     end
     local b = table.remove(builds, idx)
     saveBuilds()
     refreshBuildOptions()
-    notify("deleted build " .. tostring(b.name))
+    notify("đã xoá build " .. tostring(b.name))
 end
 
 -- Build codes: "MTC1:" + hex of the JSON of the clipboard
@@ -748,11 +954,11 @@ end
 
 local function exportCode()
     if not clip then
-        notify("clipboard is empty", "Warning")
+        notify("clipboard trống", "Warning")
         return
     end
     local code = CODE_PREFIX .. toHex(HttpService:JSONEncode(clip))
-    Window:CopyToClipboard(code, "build code")
+    Window:CopyToClipboard(code, "mã build")
 end
 
 local function importCode(raw)
@@ -761,24 +967,24 @@ local function importCode(raw)
         src = ((getclipboard() or ""):gsub("%s+", ""))
     end
     if src:sub(1, #CODE_PREFIX) ~= CODE_PREFIX then
-        notify("not a build code", "Warning")
+        notify("không phải mã build", "Warning")
         return
     end
     local ok, data = pcall(function()
         return HttpService:JSONDecode(fromHex(src:sub(#CODE_PREFIX + 1)))
     end)
     if not ok or typeof(data) ~= "table" or typeof(data.items) ~= "table" then
-        notify("build code is broken", "Error")
+        notify("mã build bị hỏng", "Error")
         return
     end
     clip = data
     if pasting then
         rebuildGhosts()
     end
-    notify("imported " .. #data.items .. " machines", "Success")
+    notify("đã nhập " .. #data.items .. " máy", "Success")
 end
 
--- Movement and misc helpers
+-- Movement and visuals
 local function collideSet(part, value)
     if originalCollide[part] == nil then
         originalCollide[part] = part.CanCollide
@@ -825,17 +1031,95 @@ local function setFps(on)
     end
 end
 
-local function applyAnonymous(on)
-    Window:SetHideName(on)
-    Window:SetHideAvatar(on)
+-- Hides the Decorations category locally, so the factory is easier to see.
+local function setDecorations(hidden)
+    local deco = Plots:FindFirstChild("Decorations")
+    if not deco then
+        return
+    end
+    for _, d in ipairs(deco:GetDescendants()) do
+        if d:IsA("BasePart") then
+            d.LocalTransparencyModifier = hidden and 1 or 0
+        end
+    end
 end
 
-local function setGlass(on)
-    Window:SetTransparent(on)
-    Window:SetBlur(on and 12 or 0)
+local function clearNameTags()
+    for _, gui in pairs(nameTags) do
+        gui:Destroy()
+    end
+    nameTags = {}
 end
 
--- Mouse: click adds to the selection, drag box-selects, ctrl removes, click in paste mode pastes.
+-- A name over every machine, capped at NAME_CAP. Refreshed every few seconds while on.
+local function refreshNameTags()
+    for b, gui in pairs(nameTags) do
+        if not b.Parent then
+            gui:Destroy()
+            nameTags[b] = nil
+        end
+    end
+    local count = 0
+    for _, b in ipairs(allBuildings()) do
+        if count >= NAME_CAP then
+            break
+        end
+        count += 1
+        if not nameTags[b] then
+            local part = b:IsA("BasePart") and b or b:FindFirstChildWhichIsA("BasePart", true)
+            if part then
+                local gui = Instance.new("BillboardGui")
+                gui.Adornee = part
+                gui.AlwaysOnTop = true
+                gui.Size = UDim2.fromOffset(160, 22)
+                gui.StudsOffset = Vector3.new(0, 3, 0)
+                local text = Instance.new("TextLabel")
+                text.BackgroundTransparency = 1
+                text.Size = UDim2.fromScale(1, 1)
+                text.TextColor3 = Color3.fromRGB(255, 220, 120)
+                text.TextStrokeTransparency = 0
+                text.TextSize = 13
+                text.Font = Enum.Font.GothamBold
+                text.Text = tostring(b:GetAttribute("Name"))
+                text.Parent = gui
+                gui.Parent = nameFolder
+                nameTags[b] = gui
+            end
+        end
+    end
+end
+
+local function machineCountText()
+    local counts, total = {}, 0
+    for _, b in ipairs(allBuildings()) do
+        local c = categoryOf(b)
+        counts[c] = (counts[c] or 0) + 1
+        total += 1
+    end
+    if total == 0 then
+        return "0 máy"
+    end
+    local keys = {}
+    for k in pairs(counts) do
+        table.insert(keys, k)
+    end
+    table.sort(keys)
+    local parts = {}
+    for _, k in ipairs(keys) do
+        table.insert(parts, k .. " " .. counts[k])
+    end
+    return total .. " máy: " .. table.concat(parts, ", ")
+end
+
+local function setGlobalCollideOff(char)
+    for _, p in ipairs(char:GetDescendants()) do
+        if p:IsA("BasePart") then
+            collideSet(p, false)
+        end
+    end
+end
+
+-- PC mouse: click adds to the selection, drag box-selects, Ctrl removes, click in paste mode pastes.
 local downAt = nil
 local dragSelecting = false
 
@@ -903,95 +1187,179 @@ local function onMouseUp()
     end
 end
 
--- Tabs. Each tab holds groupboxes; each groupbox holds elements.
+-- Phone: a tap on a machine acts by the "Khi chạm" choice; in paste mode a tap moves the ghost.
+local function onTap(pos, processed)
+    if processed then
+        return
+    end
+    local cam = WS.CurrentCamera
+    local res = rayCast(cam:ScreenPointToRay(pos.X, pos.Y))
+    if not res then
+        return
+    end
+    if pasting then
+        aimPos = res.Position
+        return
+    end
+    local b = buildingOf(res.Instance)
+    if not b then
+        return
+    end
+    local mode = H.tapMode.Get() or "Chọn"
+    if mode == "Chọn" then
+        addSel(b)
+        lastTap = b
+    elseif mode == "Bỏ chọn" then
+        removeSel(b)
+    end
+end
 
-local tSelect = Window:CreateTab({ Name = "Select", Icon = "crosshair" })
-local gSelect = tSelect:CreateGroupbox({ Name = "Selection", Side = "Left" })
-gSelect:CreateLabel("click adds, drag box-selects, ctrl removes. Q selects all, X clears.")
-gSelect:CreateButton({ Name = "Select all", Callback = selectAllBuildings })
-gSelect:CreateButton({ Name = "Clear selection", Callback = clearAndNotify })
+-- Tabs. One tab "Graphyte" with sub tabs. Nothing is added to any other tab.
+local Main = Window:CreateTab({ Name = "Graphyte", Icon = "crosshair" })
+local tGuide = Main:CreateSubTab({ Name = "Hướng dẫn" })
+local tSelect = Main:CreateSubTab({ Name = "Chọn" })
+local tCopy = Main:CreateSubTab({ Name = "Sao chép" })
+local tEdit = Main:CreateSubTab({ Name = "Sửa" })
+local tLibrary = Main:CreateSubTab({ Name = "Thư viện" })
+local tMove = Main:CreateSubTab({ Name = "Di chuyển" })
+local tMisc = Main:CreateSubTab({ Name = "Khác" })
+local tKeys = Main:CreateSubTab({ Name = "Phím" })
 
-local tCopy = Window:CreateTab({ Name = "Copy", Icon = "copy" })
-local gCopy = tCopy:CreateGroupbox({ Name = "Copy", Side = "Left" })
-gCopy:CreateButton({ Name = "Copy selection", Callback = copySelected })
-pasteAfterCopy = gCopy:CreateToggle({ Name = "Paste right away after copy", CurrentValue = false, Flag = "GXPasteAfterCopy" })
-deselectAfterCopy = gCopy:CreateToggle({ Name = "Deselect after copy", CurrentValue = false, Flag = "GXDeselectAfterCopy" })
-local gPaste = tCopy:CreateGroupbox({ Name = "Paste", Side = "Right" })
-gPaste:CreateButton({ Name = "Paste mode", Callback = togglePaste })
-keepPasting = gPaste:CreateToggle({ Name = "Keep pasting", CurrentValue = false, Flag = "GXKeepPasting" })
-autoBuy = gPaste:CreateToggle({ Name = "Auto buy missing machines", CurrentValue = false, Flag = "GXAutoBuy" })
-autoConnect = gPaste:CreateToggle({ Name = "Auto connect wires and pipes", CurrentValue = true, Flag = "GXAutoConnect" })
-placeSpeed = gPaste:CreateSlider({ Name = "Place speed", Range = { 1, 32 }, Increment = 1, CurrentValue = 8, Flag = "GXPlaceSpeed" })
-gridSnap = gPaste:CreateSlider({ Name = "Grid snap", Range = { 1, 8 }, Increment = 1, Suffix = " studs", CurrentValue = 4, Flag = "GXGrid" })
-gPaste:CreateButton({ Name = "Rotate 90", Callback = rotateStep })
-gPaste:CreateButton({ Name = "Cancel paste", Callback = exitPaste })
+-- Hướng dẫn
+local gStart = tGuide:CreateGroupbox({ Name = "Bắt đầu", Side = "Left" })
+gStart:CreateParagraph({
+    Title = "Ở đâu",
+    Content = "Mọi thứ nằm trong tab Graphyte. Mỗi nhóm chức năng là một tab nhỏ phía trên.",
+})
+gStart:CreateParagraph({
+    Title = "Trên PC",
+    Content = "Click trái để chọn máy, kéo chuột để chọn nhiều, giữ Ctrl để bỏ chọn. C sao chép, V bật chế độ dán rồi click để đặt, R xoay, E huỷ, Delete xoá nhanh, Z hoàn tác.",
+})
+local gStart2 = tGuide:CreateGroupbox({ Name = "Trên điện thoại", Side = "Right" })
+gStart2:CreateParagraph({
+    Title = "Chạm để làm",
+    Content = "Tab Chọn: để mục Khi chạm vào máy là Chọn, rồi chạm máy để chọn. Sao chép xong thì bấm Bật / tắt chế độ dán, chạm chỗ muốn đặt (bóng máy sẽ nằm đó), bấm Đặt tại đây. Xoá và thay máy phải bấm hai lần.",
+})
+gStart2:CreateParagraph({
+    Title = "Không đụng vào",
+    Content = "Graphyte không đổi Cài đặt, theme, config, phím ẩn hub hay các tab khác. Tắt từng tính năng bằng công tắc. Đóng hub là tắt hẳn Graphyte.",
+})
 
-local tEdit = Window:CreateTab({ Name = "Edit", Icon = "hammer" })
-local gDelete = tEdit:CreateGroupbox({ Name = "Delete", Side = "Left" })
-gDelete:CreateButton({ Name = "Delete selected (press twice)", DoubleClick = true, Style = "Danger", Callback = deleteSelected })
-gDelete:CreateButton({ Name = "Fast delete", Callback = deleteSelected })
-local gReplace = tEdit:CreateGroupbox({ Name = "Replace", Side = "Right" })
-replaceDropdown = gReplace:CreateDropdown({ Name = "Building", Options = allBuildingNames(), Searchable = true, MaxRows = 8 })
+-- Chọn
+local gPick = tSelect:CreateGroupbox({ Name = "Chọn máy", Side = "Left" })
+gPick:CreateLabel("PC: click chọn, kéo để chọn nhiều, Ctrl để bỏ chọn.")
+gPick:CreateButton({ Name = "Chọn tất cả", Callback = selectAllBuildings })
+gPick:CreateButton({ Name = "Bỏ chọn hết", Callback = clearAndNotify })
+H.tapMode = gPick:CreateDropdown({
+    Name = "Khi chạm vào máy (điện thoại)",
+    Options = { "Chọn", "Bỏ chọn", "Tắt" },
+    CurrentOption = "Chọn",
+})
+local gFast = tSelect:CreateGroupbox({ Name = "Chọn nhanh", Side = "Right" })
+H.typeDrop = gFast:CreateDropdown({ Name = "Loại máy", Options = typeOptions(), Searchable = true, MaxRows = 8 })
+gFast:CreateButton({ Name = "Chọn hết loại này", Callback = selectType })
+gFast:CreateButton({ Name = "Làm mới danh sách loại", Callback = refreshTypeList })
+H.radiusSlider = gFast:CreateSlider({ Name = "Bán kính (studs)", Range = { 5, 200 }, Increment = 5, CurrentValue = 30 })
+gFast:CreateButton({ Name = "Chọn quanh điểm chạm cuối", Callback = selectNear })
+
+-- Sao chép
+local gCopy = tCopy:CreateGroupbox({ Name = "Sao chép", Side = "Left" })
+gCopy:CreateButton({ Name = "Sao chép vùng đã chọn", Callback = copySelected })
+H.pasteAfterCopy = gCopy:CreateToggle({ Name = "Dán ngay sau khi sao chép", CurrentValue = false })
+H.deselectAfterCopy = gCopy:CreateToggle({ Name = "Bỏ chọn sau khi sao chép", CurrentValue = false })
+local gPaste = tCopy:CreateGroupbox({ Name = "Dán", Side = "Right" })
+gPaste:CreateButton({ Name = "Bật / tắt chế độ dán", Callback = togglePaste })
+gPaste:CreateButton({ Name = "Đặt tại đây", Callback = placeHere })
+gPaste:CreateButton({ Name = "Xoay 90 độ", Callback = rotateStep })
+gPaste:CreateButton({ Name = "Huỷ dán", Callback = exitPaste })
+gPaste:CreateButton({
+    Name = "Ngắm lại giữa màn hình",
+    Callback = function()
+        aimPos = nil
+        notify("bóng máy về giữa màn hình")
+    end,
+})
+H.keepPasting = gPaste:CreateToggle({ Name = "Dán liên tục", CurrentValue = false })
+H.autoBuy = gPaste:CreateToggle({ Name = "Tự mua máy còn thiếu", CurrentValue = false })
+H.autoConnect = gPaste:CreateToggle({ Name = "Tự nối dây và ống", CurrentValue = true })
+H.placeSpeed = gPaste:CreateSlider({ Name = "Tốc độ đặt", Range = { 1, 32 }, Increment = 1, CurrentValue = 8 })
+H.gridSnap = gPaste:CreateSlider({ Name = "Lưới (studs)", Range = { 1, 8 }, Increment = 1, CurrentValue = 4 })
+
+-- Sửa
+local gDel = tEdit:CreateGroupbox({ Name = "Xoá", Side = "Left" })
+gDel:CreateButton({ Name = "Xoá vùng đã chọn (bấm 2 lần)", DoubleClick = true, Style = "Danger", Callback = deleteSelected })
+gDel:CreateButton({ Name = "Xoá nhanh", Callback = deleteSelected })
+local gReplace = tEdit:CreateGroupbox({ Name = "Thay máy", Side = "Right" })
+H.replaceDropdown = gReplace:CreateDropdown({ Name = "Loại mới", Options = allBuildingNames(), Searchable = true, MaxRows = 8 })
 gReplace:CreateButton({
-    Name = "Replace selected (press twice)",
+    Name = "Thay máy đã chọn (bấm 2 lần)",
     DoubleClick = true,
     Style = "Danger",
     Callback = function()
-        replaceSelected(replaceDropdown.Get())
+        replaceSelected(H.replaceDropdown.Get())
     end,
 })
-local gUndo = tEdit:CreateGroupbox({ Name = "Undo", Side = "Left" })
-gUndo:CreateButton({ Name = "Undo last", Callback = undoLast })
-gUndo:CreateLabel("keeps the last 30 paste, delete and replace actions.")
+local gMove = tEdit:CreateGroupbox({ Name = "Dời máy", Side = "Left" })
+H.moveStepSlider = gMove:CreateSlider({ Name = "Bước dời (studs)", Range = { 1, 20 }, Increment = 1, CurrentValue = 4 })
+gMove:CreateButton({ Name = "Dời sang +X", Callback = function() moveSelected(stepVec(1, 0, 0)) end })
+gMove:CreateButton({ Name = "Dời sang -X", Callback = function() moveSelected(stepVec(-1, 0, 0)) end })
+gMove:CreateButton({ Name = "Dời sang +Z", Callback = function() moveSelected(stepVec(0, 0, 1)) end })
+gMove:CreateButton({ Name = "Dời sang -Z", Callback = function() moveSelected(stepVec(0, 0, -1)) end })
+gMove:CreateButton({ Name = "Dời lên", Callback = function() moveSelected(stepVec(0, 1, 0)) end })
+gMove:CreateButton({ Name = "Dời xuống", Callback = function() moveSelected(stepVec(0, -1, 0)) end })
+local gUndo = tEdit:CreateGroupbox({ Name = "Hoàn tác", Side = "Right" })
+gUndo:CreateButton({ Name = "Hoàn tác lần cuối", Callback = undoLast })
+gUndo:CreateLabel("giữ 30 thao tác: dán, xoá, thay, dời.")
 
+-- Thư viện
 loadBuilds()
 refreshBuildOptions()
-local tLib = Window:CreateTab({ Name = "Library", Icon = "library" })
-local gBuilds = tLib:CreateGroupbox({ Name = "Builds", Side = "Left" })
-buildInput = gBuilds:CreateInput({ Name = "Build name", PlaceholderText = "optional" })
+local gBuilds = tLibrary:CreateGroupbox({ Name = "Build đã lưu", Side = "Left" })
+H.buildInput = gBuilds:CreateInput({ Name = "Tên build", PlaceholderText = "tuỳ chọn" })
 gBuilds:CreateButton({
-    Name = "Save clipboard as build",
+    Name = "Lưu clipboard thành build",
     Callback = function()
-        saveBuild(buildInput.Get())
+        saveBuild(H.buildInput.Get())
     end,
 })
-buildDropdown = gBuilds:CreateDropdown({ Name = "Saved builds", Options = buildOptions, Searchable = true, MaxRows = 6 })
-gBuilds:CreateButton({ Name = "Load to clipboard", Callback = loadSelectedBuild })
-gBuilds:CreateButton({ Name = "Paste build", Callback = pasteSelectedBuild })
-gBuilds:CreateButton({ Name = "Delete build (press twice)", DoubleClick = true, Style = "Danger", Callback = deleteSelectedBuild })
-local gCodes = tLib:CreateGroupbox({ Name = "Build codes", Side = "Right" })
-gCodes:CreateButton({ Name = "Copy clipboard as code", Callback = exportCode })
-codeInput = gCodes:CreateInput({ Name = "Code", PlaceholderText = "MTC1:..." })
+H.buildDropdown = gBuilds:CreateDropdown({ Name = "Build", Options = buildOptions, Searchable = true, MaxRows = 6 })
+gBuilds:CreateButton({ Name = "Nạp build vào clipboard", Callback = loadSelectedBuild })
+gBuilds:CreateButton({ Name = "Dán build", Callback = pasteSelectedBuild })
+gBuilds:CreateButton({ Name = "Xoá build (bấm 2 lần)", DoubleClick = true, Style = "Danger", Callback = deleteSelectedBuild })
+local gCodes = tLibrary:CreateGroupbox({ Name = "Mã build", Side = "Right" })
+gCodes:CreateButton({ Name = "Chép clipboard thành mã", Callback = exportCode })
+H.codeInput = gCodes:CreateInput({ Name = "Mã", PlaceholderText = "MTC1:..." })
 gCodes:CreateButton({
-    Name = "Import code (box, or clipboard if empty)",
+    Name = "Nhập mã (ô trên, hoặc clipboard nếu ô trống)",
     Callback = function()
-        importCode(codeInput.Get())
+        importCode(H.codeInput.Get())
     end,
 })
 
-local tMove = Window:CreateTab({ Name = "Move", Icon = "move" })
-local gWalk = tMove:CreateGroupbox({ Name = "Walk", Side = "Left" })
-walkOn = gWalk:CreateToggle({ Name = "Walk speed override", CurrentValue = false, Flag = "GXWalkOn" })
-walkSpeed = gWalk:CreateSlider({ Name = "Walk speed", Range = { 16, 150 }, Increment = 1, CurrentValue = 16, Flag = "GXWalkSpeed" })
-local gFly = tMove:CreateGroupbox({ Name = "Fly", Side = "Left" })
-flyOn = gFly:CreateToggle({ Name = "Fly (WASD, space, shift)", CurrentValue = false, Flag = "GXFly" })
-flySpeed = gFly:CreateSlider({ Name = "Fly speed", Range = { 10, 300 }, Increment = 5, CurrentValue = 60, Flag = "GXFlySpeed" })
-local gCollide = tMove:CreateGroupbox({ Name = "Collision", Side = "Right" })
-noclipOn = gCollide:CreateToggle({
-    Name = "Noclip",
+-- Di chuyển
+local gWalk = tMove:CreateGroupbox({ Name = "Đi bộ", Side = "Left" })
+H.walkOn = gWalk:CreateToggle({ Name = "Đổi tốc độ đi bộ", CurrentValue = false })
+H.walkSpeed = gWalk:CreateSlider({ Name = "Tốc độ đi", Range = { 16, 150 }, Increment = 1, CurrentValue = 16 })
+gWalk:CreateButton({ Name = "Đến vùng đã chọn", Callback = goToSelection })
+local gFly = tMove:CreateGroupbox({ Name = "Bay", Side = "Left" })
+H.flyOn = gFly:CreateToggle({ Name = "Bay (PC: WASD, Space, Shift; điện thoại: joystick)", CurrentValue = false })
+H.flySpeed = gFly:CreateSlider({ Name = "Tốc độ bay", Range = { 10, 300 }, Increment = 5, CurrentValue = 60 })
+H.flyUpOn = gFly:CreateToggle({ Name = "Bay lên (điện thoại)", CurrentValue = false })
+H.flyDownOn = gFly:CreateToggle({ Name = "Bay xuống (điện thoại)", CurrentValue = false })
+local gCollide = tMove:CreateGroupbox({ Name = "Va chạm", Side = "Right" })
+H.noclipOn = gCollide:CreateToggle({
+    Name = "Xuyên tường (noclip)",
     CurrentValue = false,
-    Flag = "GXNoclip",
     Callback = function(v)
         if not v then
             restoreCollide()
         end
     end,
 })
-infJumpOn = gCollide:CreateToggle({ Name = "Infinite jump", CurrentValue = false, Flag = "GXInfJump" })
-antiFlingOn = gCollide:CreateToggle({
-    Name = "Anti fling",
+H.infJumpOn = gCollide:CreateToggle({ Name = "Nhảy liên tục", CurrentValue = false })
+H.antiFlingOn = gCollide:CreateToggle({
+    Name = "Chống bị hất",
     CurrentValue = false,
-    Flag = "GXAntiFling",
     Callback = function(v)
         if not v then
             restoreCollide()
@@ -999,110 +1367,98 @@ antiFlingOn = gCollide:CreateToggle({
     end,
 })
 
-local tMisc = Window:CreateTab({ Name = "Misc", Icon = "sparkles" })
-local gVisual = tMisc:CreateGroupbox({ Name = "Visuals", Side = "Left" })
-noPollutionOn = gVisual:CreateToggle({
-    Name = "No pollution effects",
+-- Khác
+local gLook = tMisc:CreateGroupbox({ Name = "Hình ảnh", Side = "Left" })
+H.noPollutionOn = gLook:CreateToggle({
+    Name = "Tắt hiệu ứng ô nhiễm",
     CurrentValue = false,
-    Flag = "GXNoPollution",
     Callback = function(v)
         setPollution(v == true)
     end,
 })
-gVisual:CreateToggle({
-    Name = "FPS saver",
+gLook:CreateToggle({
+    Name = "Tiết kiệm FPS",
     CurrentValue = false,
-    Flag = "GXFpsSaver",
     Callback = function(v)
         setFps(v == true)
     end,
 })
-local gSafety = tMisc:CreateGroupbox({ Name = "Safety", Side = "Right" })
-antiAfkOn = gSafety:CreateToggle({ Name = "Anti AFK", CurrentValue = true, Flag = "GXAntiAfk" })
-anonymousOn = gSafety:CreateToggle({
-    Name = "Anonymous mode",
-    Desc = "hides your name, headshot and money",
+H.hideDecoOn = gLook:CreateToggle({
+    Name = "Ẩn trang trí",
     CurrentValue = false,
-    Flag = "GXAnonymous",
     Callback = function(v)
-        applyAnonymous(v == true)
+        setDecorations(v == true)
     end,
 })
-autoRejoinOn = gSafety:CreateToggle({ Name = "Auto rejoin on error", CurrentValue = true, Flag = "GXAutoRejoin" })
+H.showNamesOn = gLook:CreateToggle({
+    Name = "Hiện tên máy",
+    CurrentValue = false,
+    Callback = function(v)
+        if v then
+            refreshNameTags()
+        else
+            clearNameTags()
+        end
+    end,
+})
+local gSafe = tMisc:CreateGroupbox({ Name = "An toàn", Side = "Right" })
+H.antiAfkOn = gSafe:CreateToggle({ Name = "Chống AFK", CurrentValue = true })
+H.anonymousOn = gSafe:CreateToggle({ Name = "Ẩn tiền trên thống kê", CurrentValue = false })
+H.autoRejoinOn = gSafe:CreateToggle({ Name = "Tự vào lại khi lỗi", CurrentValue = false })
 
-local tIface = Window:CreateTab({ Name = "Interface", Icon = "settings" })
-local gKeys = tIface:CreateGroupbox({ Name = "Keybinds", Side = "Left" })
-gKeys:CreateKeybind({ Name = "Copy selection", CurrentKeybind = "C", Flag = "GXKeyCopy", Callback = copySelected })
-gKeys:CreateKeybind({ Name = "Paste mode", CurrentKeybind = "V", Flag = "GXKeyPaste", Callback = togglePaste })
-gKeys:CreateKeybind({ Name = "Rotate 90", CurrentKeybind = "R", Flag = "GXKeyRotate", Callback = rotateStep })
-gKeys:CreateKeybind({ Name = "Cancel paste", CurrentKeybind = "E", Flag = "GXKeyCancel", Callback = exitPaste })
-gKeys:CreateKeybind({ Name = "Select all", CurrentKeybind = "Q", Flag = "GXKeySelectAll", Callback = selectAllBuildings })
-gKeys:CreateKeybind({ Name = "Clear selection", CurrentKeybind = "X", Flag = "GXKeyClear", Callback = clearAndNotify })
-gKeys:CreateKeybind({ Name = "Fast delete", CurrentKeybind = "Delete", Flag = "GXKeyDelete", Callback = deleteSelected })
-gKeys:CreateKeybind({ Name = "Undo", CurrentKeybind = "Z", Flag = "GXKeyUndo", Callback = undoLast })
-local gLive = tIface:CreateGroupbox({ Name = "Live stats", Side = "Right" })
-statusMoney = gLive:CreateStatus({
-    Name = "Money",
+-- Phím (PC)
+local gKeys = tKeys:CreateGroupbox({ Name = "Phím tắt (PC)", Side = "Left" })
+gKeys:CreateKeybind({ Name = "Sao chép", CurrentKeybind = "C", Callback = copySelected })
+gKeys:CreateKeybind({ Name = "Bật / tắt dán", CurrentKeybind = "V", Callback = togglePaste })
+gKeys:CreateKeybind({ Name = "Xoay 90 độ", CurrentKeybind = "R", Callback = rotateStep })
+gKeys:CreateKeybind({ Name = "Huỷ dán", CurrentKeybind = "E", Callback = exitPaste })
+gKeys:CreateKeybind({ Name = "Chọn tất cả", CurrentKeybind = "Q", Callback = selectAllBuildings })
+gKeys:CreateKeybind({ Name = "Bỏ chọn", CurrentKeybind = "X", Callback = clearAndNotify })
+gKeys:CreateKeybind({ Name = "Xoá nhanh", CurrentKeybind = "Delete", Callback = deleteSelected })
+gKeys:CreateKeybind({ Name = "Hoàn tác", CurrentKeybind = "Z", Callback = undoLast })
+local gStats = tKeys:CreateGroupbox({ Name = "Thống kê", Side = "Right" })
+H.statusMoney = gStats:CreateStatus({
+    Name = "Tiền",
     Style = "Row",
-    Pin = true,
     UpdateRate = 0.5,
     Update = function()
-        if anonymousOn.Value then
-            return "hidden"
+        if H.anonymousOn.Value then
+            return "ẩn"
         end
         return tostring(math.floor(Money.Value))
     end,
 })
-statusSelected = gLive:CreateStatus({
-    Name = "Selected",
+H.statusSelected = gStats:CreateStatus({
+    Name = "Đang chọn",
     Style = "Row",
     UpdateRate = 0.25,
     Update = function()
         return selCount
     end,
 })
-statusClipboard = gLive:CreateStatus({
+H.statusClipboard = gStats:CreateStatus({
     Name = "Clipboard",
     Style = "Row",
     UpdateRate = 0.5,
     Update = function()
         if not clip then
-            return "empty"
+            return "trống"
         end
-        return #clip.items .. " machines"
+        return #clip.items .. " máy"
     end,
 })
-statusBuilder = gLive:CreateStatus({
-    Name = "Builder",
+H.statusBuilder = gStats:CreateStatus({
+    Name = "Trạng thái",
     Style = "Row",
-    Pin = true,
     UpdateRate = 0.25,
     Update = function()
         return status
     end,
 })
-local gLook = tIface:CreateGroupbox({ Name = "Look", Side = "Right" })
-gLook:CreateToggle({
-    Name = "Frosted glass effect",
-    Desc = "see-through window with background blur",
-    CurrentValue = false,
-    Flag = "GXGlass",
-    Callback = function(v)
-        setGlass(v == true)
-    end,
-})
-gLook:CreateButton({
-    Name = "Unload",
-    Style = "Danger",
-    Callback = function()
-        Window:Destroy()
-    end,
-})
-tIface:CreateThemeManager({ Name = "Themes", Side = "Left" })
-tIface:CreateConfigManager({ Name = "Configs", Side = "Right" })
+H.labelMachines = gStats:CreateLabel({ Text = "đang đếm...", Update = machineCountText, UpdateRate = 2 })
 
 -- Loops and input. Connected after the tabs, because the handles above are filled in by then.
-local statTimer, pollTimer = 0, 0
+local statTimer, pollTimer, nameTimer = 0, 0, 0
 local lastFling = 0
 
 track(RunService.Heartbeat:Connect(function(dt)
@@ -1113,34 +1469,43 @@ track(RunService.Heartbeat:Connect(function(dt)
         if origWalk == nil then
             origWalk = hum.WalkSpeed
         end
-        if walkOn.Value then
-            hum.WalkSpeed = math.clamp(walkSpeed.Value, 16, 150)
+        if H.walkOn.Value then
+            hum.WalkSpeed = math.clamp(H.walkSpeed.Value, 16, 150)
         end
-        if flyOn.Value then
+        if H.flyOn.Value then
             local cf = WS.CurrentCamera.CFrame
             local dir = Vector3.zero
-            if UIS:IsKeyDown(Enum.KeyCode.W) then
-                dir += cf.LookVector
+            if UIS.KeyboardEnabled then
+                if UIS:IsKeyDown(Enum.KeyCode.W) then
+                    dir += cf.LookVector
+                end
+                if UIS:IsKeyDown(Enum.KeyCode.S) then
+                    dir -= cf.LookVector
+                end
+                if UIS:IsKeyDown(Enum.KeyCode.D) then
+                    dir += cf.RightVector
+                end
+                if UIS:IsKeyDown(Enum.KeyCode.A) then
+                    dir -= cf.RightVector
+                end
+            else
+                -- phone: the joystick direction, turned into the camera's own frame
+                local md = hum.MoveDirection
+                if md.Magnitude > 0 then
+                    local rel = cf:VectorToObjectSpace(md)
+                    dir += cf.LookVector * (-rel.Z) + cf.RightVector * rel.X
+                end
             end
-            if UIS:IsKeyDown(Enum.KeyCode.S) then
-                dir -= cf.LookVector
-            end
-            if UIS:IsKeyDown(Enum.KeyCode.D) then
-                dir += cf.RightVector
-            end
-            if UIS:IsKeyDown(Enum.KeyCode.A) then
-                dir -= cf.RightVector
-            end
-            if UIS:IsKeyDown(Enum.KeyCode.Space) then
+            if H.flyUpOn.Value or UIS:IsKeyDown(Enum.KeyCode.Space) then
                 dir += Vector3.yAxis
             end
-            if UIS:IsKeyDown(Enum.KeyCode.LeftShift) then
+            if H.flyDownOn.Value or UIS:IsKeyDown(Enum.KeyCode.LeftShift) then
                 dir -= Vector3.yAxis
             end
             if dir.Magnitude > 0 then
                 dir = dir.Unit
             end
-            root.AssemblyLinearVelocity = dir * math.clamp(flySpeed.Value, 10, 300)
+            root.AssemblyLinearVelocity = dir * math.clamp(H.flySpeed.Value, 10, 300)
         end
     end
 
@@ -1153,8 +1518,16 @@ track(RunService.Heartbeat:Connect(function(dt)
     pollTimer += dt
     if pollTimer >= 3 then
         pollTimer = 0
-        if noPollutionOn.Value then
+        if H.noPollutionOn.Value then
             setPollution(true)
+        end
+    end
+
+    nameTimer += dt
+    if nameTimer >= 5 then
+        nameTimer = 0
+        if H.showNamesOn.Value then
+            refreshNameTags()
         end
     end
 end))
@@ -1175,29 +1548,21 @@ track(RunService.RenderStepped:Connect(function()
 end))
 
 track(RunService.Stepped:Connect(function()
-    if noclipOn.Value and LP.Character then
-        for _, p in ipairs(LP.Character:GetDescendants()) do
-            if p:IsA("BasePart") then
-                collideSet(p, false)
-            end
-        end
+    if H.noclipOn.Value and LP.Character then
+        setGlobalCollideOff(LP.Character)
     end
-    if antiFlingOn.Value and os.clock() - lastFling > 0.2 then
+    if H.antiFlingOn.Value and os.clock() - lastFling > 0.2 then
         lastFling = os.clock()
         for _, pl in ipairs(Players:GetPlayers()) do
             if pl ~= LP and pl.Character then
-                for _, p in ipairs(pl.Character:GetDescendants()) do
-                    if p:IsA("BasePart") then
-                        collideSet(p, false)
-                    end
-                end
+                setGlobalCollideOff(pl.Character)
             end
         end
     end
 end))
 
 track(UIS.JumpRequest:Connect(function()
-    if not infJumpOn.Value then
+    if not H.infJumpOn.Value then
         return
     end
     local char = LP.Character
@@ -1208,18 +1573,18 @@ track(UIS.JumpRequest:Connect(function()
 end))
 
 track(LP.Idled:Connect(function()
-    if antiAfkOn.Value then
+    if H.antiAfkOn.Value then
         VirtualUser:CaptureController()
         VirtualUser:ClickButton2(Vector2.zero)
     end
 end))
 
 track(GuiService.ErrorMessageChanged:Connect(function(msg)
-    if not autoRejoinOn.Value or rejoining or msg == nil or msg == "" then
+    if not H.autoRejoinOn.Value or rejoining or msg == nil or msg == "" then
         return
     end
     rejoining = true
-    notify("error, rejoining in 3s", "Warning")
+    notify("lỗi, sẽ vào lại sau 3 giây", "Warning")
     task.delay(3, function()
         pcall(function()
             TeleportService:Teleport(game.PlaceId, LP)
@@ -1228,26 +1593,29 @@ track(GuiService.ErrorMessageChanged:Connect(function(msg)
 end))
 
 track(UIS.InputBegan:Connect(function(input, gp)
-    if gp or input.UserInputType ~= Enum.UserInputType.MouseButton1 then
+    if gp or touchOnly() or input.UserInputType ~= Enum.UserInputType.MouseButton1 then
         return
     end
     onMouseDown()
 end))
 
 track(UIS.InputChanged:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.MouseMovement then
+    if input.UserInputType == Enum.UserInputType.MouseMovement and not touchOnly() then
         onMouseMove()
     end
 end))
 
 track(UIS.InputEnded:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+    if input.UserInputType == Enum.UserInputType.MouseButton1 and not touchOnly() then
         onMouseUp()
     end
 end))
 
--- Clean unload: the library disconnects its own things, this stops ours and puts the game back.
+track(UIS.TouchTapInWorld:Connect(onTap))
+
+-- Only Graphyte's own loops, connections and game changes are undone here. The hub is not touched.
 Window:OnUnload(function()
+    env.GraphyteStop = nil
     for _, c in ipairs(conns) do
         c:Disconnect()
     end
@@ -1255,7 +1623,9 @@ Window:OnUnload(function()
     clearSel()
     restoreCollide()
     setPollution(false)
+    setDecorations(false)
     setFps(false)
+    clearNameTags()
     Lighting.GlobalShadows = origShadows
     local char = LP.Character
     local hum = char and char:FindFirstChildOfClass("Humanoid")
@@ -1264,8 +1634,9 @@ Window:OnUnload(function()
     end
     selFolder:Destroy()
     ghostFolder:Destroy()
+    nameFolder:Destroy()
     boxGui:Destroy()
 end)
 
-Window:LoadAutoload()
-notify("loaded. copy C, paste mode V, undo Z", "Success")
+env.GraphyteStop = true
+notify("sẵn sàng. vào tab Graphyte, mục Hướng dẫn", "Success")
