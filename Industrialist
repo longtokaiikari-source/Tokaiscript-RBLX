@@ -1,0 +1,1271 @@
+-- Graphyte | Industrialist, on HawkTokaiLib (Source.luau + addons/Config.luau).
+-- Executor script. The game's own remotes, from the dump:
+--   PlacementSystem.PlaceBind  InvokeServer(def, cframe, nil, autobuy, true, autoConnect), false = failed
+--   PlacementSystem.Delete     FireServer(model) or FireServer({models})
+-- A machine is Workspace.Plots.<Category>.<model> with attribute "Name" = building def name.
+-- Wires and pipes: paste runs the game's own auto connect, so adjacent connectors re-link.
+-- The source routing is not copied.
+-- Local copy of the library instead of the repo: loadstring(readfile("HawkTokaiLib/Source.luau"))()
+
+local LIB_URL = "https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/refs/heads/main/Source.luau"
+local CONFIG_URL = "https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/refs/heads/main/addons/Config.luau"
+
+local HawkTokaiLib = loadstring(game:HttpGet(LIB_URL))()
+loadstring(game:HttpGet(CONFIG_URL))()(HawkTokaiLib) -- configs, the config manager, share codes
+
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local WS = game:GetService("Workspace")
+local UIS = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local CollectionService = game:GetService("CollectionService")
+local TeleportService = game:GetService("TeleportService")
+local GuiService = game:GetService("GuiService")
+local VirtualUser = game:GetService("VirtualUser")
+local HttpService = game:GetService("HttpService")
+local Lighting = game:GetService("Lighting")
+
+local LP = Players.LocalPlayer
+local Mouse = LP:GetMouse()
+local PlayerGui = LP:WaitForChild("PlayerGui")
+
+local PS = RS:WaitForChild("PlacementSystem")
+local Buildings = PS:WaitForChild("Buildings")
+local PlaceBind = PS:WaitForChild("PlaceBind")
+local DeleteRemote = PS:WaitForChild("Delete")
+local Money = RS:WaitForChild("Money")
+local Plots = WS:WaitForChild("Plots")
+
+-- Palettes for the theme manager. "Frosted Glass" is the light palette; the glass effect
+-- (see-through window + blur) is the toggle under Interface > Look.
+HawkTokaiLib.ThemePresets.Carbon = {
+    Background = Color3.fromRGB(18, 18, 22),
+    Surface = Color3.fromRGB(26, 26, 32),
+    Surface2 = Color3.fromRGB(34, 34, 41),
+    Surface3 = Color3.fromRGB(44, 44, 53),
+    Stroke = Color3.fromRGB(60, 60, 72),
+    StrokeHover = Color3.fromRGB(88, 88, 104),
+    Accent = Color3.fromRGB(255, 170, 60),
+    AccentDark = Color3.fromRGB(22, 20, 18),
+    Text = Color3.fromRGB(236, 236, 242),
+    Muted = Color3.fromRGB(148, 148, 160),
+    Success = Color3.fromRGB(96, 222, 140),
+    Warning = Color3.fromRGB(255, 200, 90),
+    Error = Color3.fromRGB(255, 100, 100),
+}
+HawkTokaiLib.ThemePresets["Frosted Glass"] = {
+    Background = Color3.fromRGB(232, 237, 246),
+    Surface = Color3.fromRGB(244, 247, 252),
+    Surface2 = Color3.fromRGB(226, 232, 243),
+    Surface3 = Color3.fromRGB(206, 214, 230),
+    Stroke = Color3.fromRGB(186, 196, 216),
+    StrokeHover = Color3.fromRGB(140, 156, 188),
+    Accent = Color3.fromRGB(88, 138, 255),
+    AccentDark = Color3.fromRGB(246, 248, 252),
+    Text = Color3.fromRGB(24, 26, 36),
+    Muted = Color3.fromRGB(92, 100, 118),
+    Success = Color3.fromRGB(28, 150, 86),
+    Warning = Color3.fromRGB(190, 120, 18),
+    Error = Color3.fromRGB(200, 48, 58),
+}
+HawkTokaiLib:SetDefaultTheme("Carbon")
+
+local Window = HawkTokaiLib:CreateWindow({
+    Name = "Graphyte | Industrialist",
+    LoadingSubtitle = "copy, paste, build",
+    ToggleUIKeybind = "Insert",
+    ConfigurationSaving = { FolderName = "HawkTokaiLib/Graphyte" },
+    Backdrop = { Weather = "None" },
+    Home = false,
+})
+
+-- Element handles. The tabs are built further down and fill these in; the functions read them at run time.
+local placeSpeed, gridSnap, keepPasting, autoBuy, autoConnect, pasteAfterCopy, deselectAfterCopy
+local buildInput, buildDropdown, codeInput, replaceDropdown
+local walkOn, walkSpeed, flyOn, flySpeed, noclipOn, infJumpOn, antiFlingOn
+local noPollutionOn, antiAfkOn, anonymousOn, autoRejoinOn
+local statusMoney, statusSelected, statusClipboard, statusBuilder
+
+local conns = {}
+local function track(conn)
+    table.insert(conns, conn)
+    return conn
+end
+
+-- State
+local clip = nil -- {items = {{cat, name, rel = {12 numbers}}}}; rel is relative to the group centroid
+local pasting = false
+local pasteBusy = false
+local rot = 0
+local ghosts = {} -- {model, relCF}
+local status = "idle"
+local undoStack = {}
+local selected = {} -- building -> Highlight, or false above the highlight cap
+local selCount = 0
+local builds = {}
+local buildOptions = {}
+local originalCollide = {} -- part -> CanCollide before we touched it
+local origWalk = nil
+local origShadows = Lighting.GlobalShadows
+local rejoining = false
+local DRAG_PX = 6
+local HIGHLIGHT_LIMIT = 200
+local CODE_PREFIX = "MTC1:"
+local BUILD_DIR = "HawkTokaiLib/GraphyteBuilds" -- own folder, so Reset on the config manager does not wipe builds
+
+-- Scene folders and the drag box
+local selFolder = Instance.new("Folder")
+selFolder.Name = "MTC_Selection"
+selFolder.Parent = WS
+
+local ghostFolder = Instance.new("Folder")
+ghostFolder.Name = "MTC_Ghosts"
+ghostFolder.Parent = WS
+
+local boxGui = Instance.new("ScreenGui")
+boxGui.Name = "MTC_Box"
+boxGui.ResetOnSpawn = false
+boxGui.IgnoreGuiInset = true
+boxGui.Parent = PlayerGui
+
+local dragBox = Instance.new("Frame")
+dragBox.BackgroundColor3 = Color3.fromRGB(255, 170, 60)
+dragBox.BackgroundTransparency = 0.8
+dragBox.BorderSizePixel = 0
+dragBox.Visible = false
+dragBox.Parent = boxGui
+local dragStroke = Instance.new("UIStroke")
+dragStroke.Color = Color3.fromRGB(255, 170, 60)
+dragStroke.Thickness = 1
+dragStroke.Parent = dragBox
+
+-- Helpers
+local function notify(text, kind)
+    Window:Notify({ Title = "Graphyte", Content = tostring(text), Type = kind or "Info", Duration = 2.5 })
+end
+
+local function pivotOf(inst)
+    if inst:IsA("Model") then
+        return inst:GetPivot()
+    elseif inst:IsA("BasePart") then
+        return inst.CFrame
+    end
+    return nil
+end
+
+local function pivotTo(inst, cf)
+    if inst:IsA("Model") then
+        inst:PivotTo(cf)
+    elseif inst:IsA("BasePart") then
+        inst.CFrame = cf
+    end
+end
+
+-- Walks up to the machine: a child of Plots.<Category> that carries the Name attribute.
+local function buildingOf(inst)
+    local cur = inst
+    while cur and cur ~= Plots do
+        if cur.Parent and cur.Parent.Parent == Plots and cur:GetAttribute("Name") ~= nil then
+            return cur
+        end
+        cur = cur.Parent
+    end
+    return nil
+end
+
+local function categoryOf(b)
+    return b:GetAttribute("Category") or b.Parent.Name
+end
+
+local function findDef(cat, name)
+    if not cat or not name then
+        return nil
+    end
+    local folder = Buildings:FindFirstChild(cat)
+    if not folder then
+        return nil
+    end
+    return folder:FindFirstChild(name)
+end
+
+local function findDefByName(typed)
+    local want = string.lower(typed or "")
+    if want == "" then
+        return nil, nil
+    end
+    for _, folder in ipairs(Buildings:GetChildren()) do
+        for _, def in ipairs(folder:GetChildren()) do
+            if string.lower(def.Name) == want then
+                return folder.Name, def
+            end
+        end
+    end
+    return nil, nil
+end
+
+local function allBuildingNames()
+    local names = {}
+    for _, folder in ipairs(Buildings:GetChildren()) do
+        for _, def in ipairs(folder:GetChildren()) do
+            table.insert(names, def.Name)
+        end
+    end
+    table.sort(names)
+    return names
+end
+
+-- Selection
+local function addSel(b)
+    if selected[b] ~= nil then
+        return
+    end
+    local h = false
+    if selCount < HIGHLIGHT_LIMIT then
+        h = Instance.new("Highlight")
+        h.Adornee = b
+        h.FillColor = Color3.fromRGB(255, 170, 60)
+        h.FillTransparency = 0.7
+        h.OutlineColor = Color3.fromRGB(255, 220, 140)
+        h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        h.Parent = selFolder
+    end
+    selected[b] = h
+    selCount += 1
+end
+
+local function removeSel(b)
+    local h = selected[b]
+    if h == nil then
+        return
+    end
+    if h then
+        h:Destroy()
+    end
+    selected[b] = nil
+    selCount -= 1
+end
+
+local function clearSel()
+    for b in pairs(selected) do
+        removeSel(b)
+    end
+end
+
+local function clearAndNotify()
+    clearSel()
+    notify("selection cleared")
+end
+
+local function selectedList()
+    local out = {}
+    for b in pairs(selected) do
+        if b.Parent then
+            table.insert(out, b)
+        end
+    end
+    return out
+end
+
+local function prune()
+    for b in pairs(selected) do
+        if not b.Parent then
+            removeSel(b)
+        end
+    end
+end
+
+local function allBuildings()
+    local out = {}
+    for _, cat in ipairs(Plots:GetChildren()) do
+        for _, b in ipairs(cat:GetChildren()) do
+            if b:GetAttribute("Name") ~= nil then
+                table.insert(out, b)
+            end
+        end
+    end
+    return out
+end
+
+local function selectAllBuildings()
+    for _, b in ipairs(allBuildings()) do
+        addSel(b)
+    end
+    notify("selected " .. selCount .. (selCount >= HIGHLIGHT_LIMIT and " (highlights capped)" or ""))
+end
+
+-- Ghosts and paste position
+local function stripGhost(g)
+    for _, d in ipairs(g:GetDescendants()) do
+        if d:IsA("Script") or d:IsA("LocalScript") or d:IsA("ProximityPrompt") or d:IsA("ClickDetector") then
+            d:Destroy()
+        elseif d:IsA("BasePart") then
+            d.Anchored = true
+            d.CanCollide = false
+            d.CanTouch = false
+            d.CanQuery = false
+            if d.Transparency < 1 then
+                d.Transparency = 0.5
+            end
+        elseif d:IsA("ParticleEmitter") or d:IsA("Beam") or d:IsA("Trail") then
+            d.Enabled = false
+        end
+    end
+end
+
+local function rebuildGhosts()
+    for _, g in ipairs(ghosts) do
+        g.model:Destroy()
+    end
+    ghosts = {}
+    if not (pasting and clip) then
+        return
+    end
+    for _, it in ipairs(clip.items) do
+        local def = findDef(it.cat, it.name)
+        if def then
+            local g = def:Clone()
+            stripGhost(g)
+            g.Parent = ghostFolder
+            table.insert(ghosts, { model = g, relCF = CFrame.new(table.unpack(it.rel)) })
+        end
+    end
+end
+
+local function exitPaste()
+    pasting = false
+    rebuildGhosts()
+    status = "idle"
+end
+
+local function enterPaste()
+    if not clip or #clip.items == 0 then
+        notify("clipboard is empty, copy something first", "Warning")
+        return
+    end
+    pasting = true
+    rebuildGhosts()
+    status = "previewing"
+end
+
+local function togglePaste()
+    if pasting then
+        exitPaste()
+    else
+        enterPaste()
+    end
+end
+
+local function rotateStep()
+    rot = (rot + 90) % 360
+end
+
+-- Grid-snapped paste origin at the mouse hit, with the current rotation.
+local function basePoint()
+    local hit = Mouse.Hit
+    if not hit then
+        return nil
+    end
+    local g = math.max(gridSnap.Value, 1)
+    local x = math.floor(hit.X / g + 0.5) * g
+    local z = math.floor(hit.Z / g + 0.5) * g
+    return CFrame.new(x, hit.Y, z) * CFrame.Angles(0, math.rad(rot), 0)
+end
+
+-- Undo helpers
+local function pushUndo(rec)
+    table.insert(undoStack, rec)
+    while #undoStack > 30 do
+        table.remove(undoStack, 1)
+    end
+end
+
+local function waitGone(b, timeout)
+    local t0 = os.clock()
+    while b.Parent and os.clock() - t0 < timeout do
+        task.wait(0.05)
+    end
+end
+
+-- Finds a placed machine by def name, category and pivot position (2.5 stud tolerance).
+local function findPlaced(cat, name, cf)
+    local best, bestD = nil, 2.5
+    for _, b in ipairs(CollectionService:GetTagged("Deletable")) do
+        if b:IsDescendantOf(Plots) and b.Parent and b:GetAttribute("Name") == name and categoryOf(b) == cat then
+            local p = pivotOf(b)
+            if p then
+                local d = (p.Position - cf.Position).Magnitude
+                if d < bestD then
+                    best, bestD = b, d
+                end
+            end
+        end
+    end
+    return best
+end
+
+-- Paste
+local function pasteNow()
+    if not (pasting and clip) or pasteBusy then
+        return
+    end
+    local base = basePoint()
+    if not base then
+        return
+    end
+    local speed = math.clamp(placeSpeed.Value, 1, 32)
+    local doBuy = autoBuy.Value == true
+    local doConnect = autoConnect.Value == true
+    local jobs = {}
+    for _, it in ipairs(clip.items) do
+        table.insert(jobs, { cat = it.cat, name = it.name, cf = base * CFrame.new(table.unpack(it.rel)) })
+    end
+    pasteBusy = true
+    status = "placing"
+    task.spawn(function()
+        local done = {}
+        local failed = 0
+        local inFlight = 0
+        for _, job in ipairs(jobs) do
+            while inFlight >= speed do
+                task.wait()
+            end
+            inFlight += 1
+            task.spawn(function()
+                local ok = false
+                local def = findDef(job.cat, job.name)
+                if def then
+                    local called, res = pcall(function()
+                        return PlaceBind:InvokeServer(def, job.cf, nil, doBuy, true, doConnect)
+                    end)
+                    ok = called and res ~= false
+                end
+                if ok then
+                    table.insert(done, job)
+                else
+                    failed += 1
+                end
+                inFlight -= 1
+            end)
+        end
+        while inFlight > 0 do
+            task.wait()
+        end
+        if #done > 0 then
+            pushUndo({ kind = "paste", items = done })
+        end
+        notify("pasted " .. #done .. (failed > 0 and (", failed " .. failed) or ""), failed > 0 and "Warning" or "Success")
+        pasteBusy = false
+        if keepPasting.Value then
+            status = "previewing"
+        else
+            exitPaste()
+        end
+    end)
+end
+
+-- Copy: centroid of the selection is the anchor, every machine is stored relative to it.
+local function copySelected()
+    local list = selectedList()
+    if #list == 0 then
+        notify("select machines first", "Warning")
+        return
+    end
+    local valid = {}
+    local sum = Vector3.zero
+    for _, b in ipairs(list) do
+        local p = pivotOf(b)
+        if p then
+            sum += p.Position
+            table.insert(valid, { b = b, cf = p })
+        end
+    end
+    if #valid == 0 then
+        return
+    end
+    local anchor = CFrame.new(sum / #valid)
+    local items = {}
+    for _, v in ipairs(valid) do
+        table.insert(items, {
+            cat = categoryOf(v.b),
+            name = v.b:GetAttribute("Name"),
+            rel = { anchor:ToObjectSpace(v.cf):GetComponents() },
+        })
+    end
+    clip = { items = items }
+    notify("copied " .. #items .. " machines", "Success")
+    if deselectAfterCopy.Value then
+        clearSel()
+    end
+    if pasteAfterCopy.Value then
+        enterPaste()
+    elseif pasting then
+        rebuildGhosts()
+    end
+end
+
+-- Delete, replace, undo
+local function deleteSelected()
+    local list = selectedList()
+    if #list == 0 then
+        notify("nothing selected", "Warning")
+        return
+    end
+    local recs = {}
+    for _, b in ipairs(list) do
+        local p = pivotOf(b)
+        if p then
+            table.insert(recs, { cat = categoryOf(b), name = b:GetAttribute("Name"), cf = p })
+        end
+    end
+    DeleteRemote:FireServer(list)
+    pushUndo({ kind = "delete", items = recs })
+    for _, b in ipairs(list) do
+        removeSel(b)
+    end
+    notify("deleted " .. #list, "Success")
+end
+
+-- Delete first (the spot is occupied), then place the new type on the same cframe.
+-- If the place fails, the old type goes back on the same cframe.
+local function replaceSelected(typed)
+    if typed == nil or typed == "" then
+        notify("pick a building in the Replace list first", "Warning")
+        return
+    end
+    local cat, def = findDefByName(typed)
+    if not def then
+        notify("no building named '" .. tostring(typed) .. "'", "Warning")
+        return
+    end
+    local list = selectedList()
+    if #list == 0 then
+        notify("nothing selected", "Warning")
+        return
+    end
+    local doBuy = autoBuy.Value == true
+    local doConnect = autoConnect.Value == true
+    status = "replacing"
+    task.spawn(function()
+        for _, b in ipairs(list) do
+            if b.Parent then
+                local oldCat, oldName, cf = categoryOf(b), b:GetAttribute("Name"), pivotOf(b)
+                if cf then
+                    removeSel(b)
+                    DeleteRemote:FireServer({ b })
+                    waitGone(b, 2)
+                    local called, res = pcall(function()
+                        return PlaceBind:InvokeServer(def, cf, nil, doBuy, true, doConnect)
+                    end)
+                    if called and res ~= false then
+                        pushUndo({
+                            kind = "replace",
+                            oldCat = oldCat,
+                            oldName = oldName,
+                            newCat = cat,
+                            newName = def.Name,
+                            cf = cf,
+                        })
+                    else
+                        local oldDef = findDef(oldCat, oldName)
+                        if oldDef then
+                            pcall(function()
+                                PlaceBind:InvokeServer(oldDef, cf, nil, false, true, doConnect)
+                            end)
+                        end
+                        notify("replace failed, put the old one back", "Error")
+                    end
+                end
+            end
+        end
+        status = "idle"
+        notify("replace done", "Success")
+    end)
+end
+
+local function undoLast()
+    local rec = table.remove(undoStack)
+    if not rec then
+        notify("nothing to undo", "Warning")
+        return
+    end
+    local doConnect = autoConnect.Value == true
+    task.spawn(function()
+        if rec.kind == "paste" then
+            local found = {}
+            for _, it in ipairs(rec.items) do
+                local b = findPlaced(it.cat, it.name, it.cf)
+                if b then
+                    table.insert(found, b)
+                end
+            end
+            if #found > 0 then
+                DeleteRemote:FireServer(found)
+            end
+            notify("undo paste: removed " .. #found .. " of " .. #rec.items)
+        elseif rec.kind == "delete" then
+            for _, it in ipairs(rec.items) do
+                local def = findDef(it.cat, it.name)
+                if def then
+                    pcall(function()
+                        PlaceBind:InvokeServer(def, it.cf, nil, false, true, doConnect)
+                    end)
+                end
+            end
+            notify("undo delete: restored " .. #rec.items)
+        elseif rec.kind == "replace" then
+            local b = findPlaced(rec.newCat, rec.newName, rec.cf)
+            if b then
+                DeleteRemote:FireServer({ b })
+                waitGone(b, 2)
+            end
+            local def = findDef(rec.oldCat, rec.oldName)
+            if def then
+                pcall(function()
+                    PlaceBind:InvokeServer(def, rec.cf, nil, false, true, doConnect)
+                end)
+            end
+            notify("undo replace")
+        end
+    end)
+end
+
+-- Build library: saved to BUILD_DIR/builds.json
+local function ensureBuildDir()
+    if typeof(makefolder) == "function" and typeof(isfolder) == "function" then
+        if not isfolder("HawkTokaiLib") then
+            makefolder("HawkTokaiLib")
+        end
+        if not isfolder(BUILD_DIR) then
+            makefolder(BUILD_DIR)
+        end
+    end
+end
+
+local function buildsPath()
+    return BUILD_DIR .. "/builds.json"
+end
+
+local function saveBuilds()
+    if typeof(writefile) ~= "function" then
+        return
+    end
+    ensureBuildDir()
+    pcall(writefile, buildsPath(), HttpService:JSONEncode(builds))
+end
+
+local function loadBuilds()
+    if typeof(readfile) ~= "function" or typeof(isfile) ~= "function" or not isfile(buildsPath()) then
+        return
+    end
+    local ok, data = pcall(function()
+        return HttpService:JSONDecode(readfile(buildsPath()))
+    end)
+    if ok and typeof(data) == "table" then
+        builds = data
+    end
+end
+
+local function refreshBuildOptions()
+    buildOptions = {}
+    for i, b in ipairs(builds) do
+        table.insert(buildOptions, ("%d. %s"):format(i, tostring(b.name)))
+    end
+    if buildDropdown then
+        buildDropdown.Refresh(buildOptions, false, true)
+    end
+end
+
+local function selectedBuildIndex()
+    if not buildDropdown then
+        return nil
+    end
+    local value = buildDropdown.Get()
+    if value == nil then
+        return nil
+    end
+    return table.find(buildOptions, value)
+end
+
+local function saveBuild(name)
+    if not clip then
+        notify("clipboard is empty", "Warning")
+        return
+    end
+    if name == nil or name == "" then
+        name = "build " .. os.time()
+    end
+    table.insert(builds, { name = name, clip = clip })
+    saveBuilds()
+    refreshBuildOptions()
+    notify("saved build " .. name, "Success")
+end
+
+local function loadSelectedBuild()
+    local idx = selectedBuildIndex()
+    local b = idx and builds[idx]
+    if not b then
+        notify("pick a build first", "Warning")
+        return false
+    end
+    clip = b.clip
+    if pasting then
+        rebuildGhosts()
+    end
+    notify("loaded " .. tostring(b.name), "Success")
+    return true
+end
+
+local function pasteSelectedBuild()
+    if loadSelectedBuild() then
+        enterPaste()
+    end
+end
+
+local function deleteSelectedBuild()
+    local idx = selectedBuildIndex()
+    if not idx then
+        notify("pick a build first", "Warning")
+        return
+    end
+    local b = table.remove(builds, idx)
+    saveBuilds()
+    refreshBuildOptions()
+    notify("deleted build " .. tostring(b.name))
+end
+
+-- Build codes: "MTC1:" + hex of the JSON of the clipboard
+local function toHex(s)
+    return (s:gsub(".", function(c)
+        return string.format("%02x", string.byte(c))
+    end))
+end
+
+local function fromHex(h)
+    return (h:gsub("%x%x", function(x)
+        return string.char(tonumber(x, 16))
+    end))
+end
+
+local function exportCode()
+    if not clip then
+        notify("clipboard is empty", "Warning")
+        return
+    end
+    local code = CODE_PREFIX .. toHex(HttpService:JSONEncode(clip))
+    Window:CopyToClipboard(code, "build code")
+end
+
+local function importCode(raw)
+    local src = (raw or ""):gsub("%s+", "")
+    if src == "" and typeof(getclipboard) == "function" then
+        src = ((getclipboard() or ""):gsub("%s+", ""))
+    end
+    if src:sub(1, #CODE_PREFIX) ~= CODE_PREFIX then
+        notify("not a build code", "Warning")
+        return
+    end
+    local ok, data = pcall(function()
+        return HttpService:JSONDecode(fromHex(src:sub(#CODE_PREFIX + 1)))
+    end)
+    if not ok or typeof(data) ~= "table" or typeof(data.items) ~= "table" then
+        notify("build code is broken", "Error")
+        return
+    end
+    clip = data
+    if pasting then
+        rebuildGhosts()
+    end
+    notify("imported " .. #data.items .. " machines", "Success")
+end
+
+-- Movement and misc helpers
+local function collideSet(part, value)
+    if originalCollide[part] == nil then
+        originalCollide[part] = part.CanCollide
+    end
+    part.CanCollide = value
+end
+
+local function restoreCollide()
+    for part, orig in pairs(originalCollide) do
+        if part.Parent then
+            part.CanCollide = orig
+        end
+    end
+    originalCollide = {}
+end
+
+-- Hides the Pollution parts under Plots, their emitters and their gui. Local only.
+local function setPollution(on)
+    for _, d in ipairs(Plots:GetDescendants()) do
+        if d.Name == "Pollution" and d:IsA("BasePart") then
+            d.LocalTransparencyModifier = on and 1 or 0
+        elseif d:IsA("ParticleEmitter") or d:IsA("Beam") or d:IsA("Trail") then
+            if d:FindFirstAncestor("Pollution") then
+                d.Enabled = not on
+            end
+        elseif d:IsA("SurfaceGui") and d.Parent and d.Parent.Name == "Pollution" then
+            d.Enabled = not on
+        end
+    end
+end
+
+local function setFps(on)
+    pcall(function()
+        if on then
+            settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+        else
+            settings().Rendering.QualityLevel = Enum.QualityLevel.Automatic
+        end
+    end)
+    if on then
+        Lighting.GlobalShadows = false
+    else
+        Lighting.GlobalShadows = origShadows
+    end
+end
+
+local function applyAnonymous(on)
+    Window:SetHideName(on)
+    Window:SetHideAvatar(on)
+end
+
+local function setGlass(on)
+    Window:SetTransparent(on)
+    Window:SetBlur(on and 12 or 0)
+end
+
+-- Mouse: click adds to the selection, drag box-selects, ctrl removes, click in paste mode pastes.
+local downAt = nil
+local dragSelecting = false
+
+local function onMouseDown()
+    if pasting then
+        pasteNow()
+        return
+    end
+    downAt = UIS:GetMouseLocation()
+    dragSelecting = false
+end
+
+local function onMouseMove()
+    if not downAt then
+        return
+    end
+    local now = UIS:GetMouseLocation()
+    if not dragSelecting and (now - downAt).Magnitude > DRAG_PX then
+        dragSelecting = true
+    end
+    if dragSelecting then
+        local minX, maxX = math.min(downAt.X, now.X), math.max(downAt.X, now.X)
+        local minY, maxY = math.min(downAt.Y, now.Y), math.max(downAt.Y, now.Y)
+        dragBox.Position = UDim2.fromOffset(minX, minY)
+        dragBox.Size = UDim2.fromOffset(maxX - minX, maxY - minY)
+        dragBox.Visible = true
+    end
+end
+
+local function onMouseUp()
+    if not downAt then
+        return
+    end
+    local start, now = downAt, UIS:GetMouseLocation()
+    downAt = nil
+    dragBox.Visible = false
+    local ctrl = UIS:IsKeyDown(Enum.KeyCode.LeftControl) or UIS:IsKeyDown(Enum.KeyCode.RightControl)
+    if dragSelecting then
+        dragSelecting = false
+        local minX, maxX = math.min(start.X, now.X), math.max(start.X, now.X)
+        local minY, maxY = math.min(start.Y, now.Y), math.max(start.Y, now.Y)
+        local cam = WS.CurrentCamera
+        for _, b in ipairs(allBuildings()) do
+            local p = pivotOf(b)
+            if p then
+                local sp, onScreen = cam:WorldToScreenPoint(p.Position)
+                if onScreen and sp.X >= minX and sp.X <= maxX and sp.Y >= minY and sp.Y <= maxY then
+                    if ctrl then
+                        removeSel(b)
+                    else
+                        addSel(b)
+                    end
+                end
+            end
+        end
+    else
+        local b = buildingOf(Mouse.Target)
+        if b then
+            if ctrl then
+                removeSel(b)
+            else
+                addSel(b)
+            end
+        end
+    end
+end
+
+-- Tabs. Each tab holds groupboxes; each groupbox holds elements.
+
+local tSelect = Window:CreateTab({ Name = "Select", Icon = "crosshair" })
+local gSelect = tSelect:CreateGroupbox({ Name = "Selection", Side = "Left" })
+gSelect:CreateLabel("click adds, drag box-selects, ctrl removes. Q selects all, X clears.")
+gSelect:CreateButton({ Name = "Select all", Callback = selectAllBuildings })
+gSelect:CreateButton({ Name = "Clear selection", Callback = clearAndNotify })
+
+local tCopy = Window:CreateTab({ Name = "Copy", Icon = "copy" })
+local gCopy = tCopy:CreateGroupbox({ Name = "Copy", Side = "Left" })
+gCopy:CreateButton({ Name = "Copy selection", Callback = copySelected })
+pasteAfterCopy = gCopy:CreateToggle({ Name = "Paste right away after copy", CurrentValue = false, Flag = "GXPasteAfterCopy" })
+deselectAfterCopy = gCopy:CreateToggle({ Name = "Deselect after copy", CurrentValue = false, Flag = "GXDeselectAfterCopy" })
+local gPaste = tCopy:CreateGroupbox({ Name = "Paste", Side = "Right" })
+gPaste:CreateButton({ Name = "Paste mode", Callback = togglePaste })
+keepPasting = gPaste:CreateToggle({ Name = "Keep pasting", CurrentValue = false, Flag = "GXKeepPasting" })
+autoBuy = gPaste:CreateToggle({ Name = "Auto buy missing machines", CurrentValue = false, Flag = "GXAutoBuy" })
+autoConnect = gPaste:CreateToggle({ Name = "Auto connect wires and pipes", CurrentValue = true, Flag = "GXAutoConnect" })
+placeSpeed = gPaste:CreateSlider({ Name = "Place speed", Range = { 1, 32 }, Increment = 1, CurrentValue = 8, Flag = "GXPlaceSpeed" })
+gridSnap = gPaste:CreateSlider({ Name = "Grid snap", Range = { 1, 8 }, Increment = 1, Suffix = " studs", CurrentValue = 4, Flag = "GXGrid" })
+gPaste:CreateButton({ Name = "Rotate 90", Callback = rotateStep })
+gPaste:CreateButton({ Name = "Cancel paste", Callback = exitPaste })
+
+local tEdit = Window:CreateTab({ Name = "Edit", Icon = "hammer" })
+local gDelete = tEdit:CreateGroupbox({ Name = "Delete", Side = "Left" })
+gDelete:CreateButton({ Name = "Delete selected (press twice)", DoubleClick = true, Style = "Danger", Callback = deleteSelected })
+gDelete:CreateButton({ Name = "Fast delete", Callback = deleteSelected })
+local gReplace = tEdit:CreateGroupbox({ Name = "Replace", Side = "Right" })
+replaceDropdown = gReplace:CreateDropdown({ Name = "Building", Options = allBuildingNames(), Searchable = true, MaxRows = 8 })
+gReplace:CreateButton({
+    Name = "Replace selected (press twice)",
+    DoubleClick = true,
+    Style = "Danger",
+    Callback = function()
+        replaceSelected(replaceDropdown.Get())
+    end,
+})
+local gUndo = tEdit:CreateGroupbox({ Name = "Undo", Side = "Left" })
+gUndo:CreateButton({ Name = "Undo last", Callback = undoLast })
+gUndo:CreateLabel("keeps the last 30 paste, delete and replace actions.")
+
+loadBuilds()
+refreshBuildOptions()
+local tLib = Window:CreateTab({ Name = "Library", Icon = "library" })
+local gBuilds = tLib:CreateGroupbox({ Name = "Builds", Side = "Left" })
+buildInput = gBuilds:CreateInput({ Name = "Build name", PlaceholderText = "optional" })
+gBuilds:CreateButton({
+    Name = "Save clipboard as build",
+    Callback = function()
+        saveBuild(buildInput.Get())
+    end,
+})
+buildDropdown = gBuilds:CreateDropdown({ Name = "Saved builds", Options = buildOptions, Searchable = true, MaxRows = 6 })
+gBuilds:CreateButton({ Name = "Load to clipboard", Callback = loadSelectedBuild })
+gBuilds:CreateButton({ Name = "Paste build", Callback = pasteSelectedBuild })
+gBuilds:CreateButton({ Name = "Delete build (press twice)", DoubleClick = true, Style = "Danger", Callback = deleteSelectedBuild })
+local gCodes = tLib:CreateGroupbox({ Name = "Build codes", Side = "Right" })
+gCodes:CreateButton({ Name = "Copy clipboard as code", Callback = exportCode })
+codeInput = gCodes:CreateInput({ Name = "Code", PlaceholderText = "MTC1:..." })
+gCodes:CreateButton({
+    Name = "Import code (box, or clipboard if empty)",
+    Callback = function()
+        importCode(codeInput.Get())
+    end,
+})
+
+local tMove = Window:CreateTab({ Name = "Move", Icon = "move" })
+local gWalk = tMove:CreateGroupbox({ Name = "Walk", Side = "Left" })
+walkOn = gWalk:CreateToggle({ Name = "Walk speed override", CurrentValue = false, Flag = "GXWalkOn" })
+walkSpeed = gWalk:CreateSlider({ Name = "Walk speed", Range = { 16, 150 }, Increment = 1, CurrentValue = 16, Flag = "GXWalkSpeed" })
+local gFly = tMove:CreateGroupbox({ Name = "Fly", Side = "Left" })
+flyOn = gFly:CreateToggle({ Name = "Fly (WASD, space, shift)", CurrentValue = false, Flag = "GXFly" })
+flySpeed = gFly:CreateSlider({ Name = "Fly speed", Range = { 10, 300 }, Increment = 5, CurrentValue = 60, Flag = "GXFlySpeed" })
+local gCollide = tMove:CreateGroupbox({ Name = "Collision", Side = "Right" })
+noclipOn = gCollide:CreateToggle({
+    Name = "Noclip",
+    CurrentValue = false,
+    Flag = "GXNoclip",
+    Callback = function(v)
+        if not v then
+            restoreCollide()
+        end
+    end,
+})
+infJumpOn = gCollide:CreateToggle({ Name = "Infinite jump", CurrentValue = false, Flag = "GXInfJump" })
+antiFlingOn = gCollide:CreateToggle({
+    Name = "Anti fling",
+    CurrentValue = false,
+    Flag = "GXAntiFling",
+    Callback = function(v)
+        if not v then
+            restoreCollide()
+        end
+    end,
+})
+
+local tMisc = Window:CreateTab({ Name = "Misc", Icon = "sparkles" })
+local gVisual = tMisc:CreateGroupbox({ Name = "Visuals", Side = "Left" })
+noPollutionOn = gVisual:CreateToggle({
+    Name = "No pollution effects",
+    CurrentValue = false,
+    Flag = "GXNoPollution",
+    Callback = function(v)
+        setPollution(v == true)
+    end,
+})
+gVisual:CreateToggle({
+    Name = "FPS saver",
+    CurrentValue = false,
+    Flag = "GXFpsSaver",
+    Callback = function(v)
+        setFps(v == true)
+    end,
+})
+local gSafety = tMisc:CreateGroupbox({ Name = "Safety", Side = "Right" })
+antiAfkOn = gSafety:CreateToggle({ Name = "Anti AFK", CurrentValue = true, Flag = "GXAntiAfk" })
+anonymousOn = gSafety:CreateToggle({
+    Name = "Anonymous mode",
+    Desc = "hides your name, headshot and money",
+    CurrentValue = false,
+    Flag = "GXAnonymous",
+    Callback = function(v)
+        applyAnonymous(v == true)
+    end,
+})
+autoRejoinOn = gSafety:CreateToggle({ Name = "Auto rejoin on error", CurrentValue = true, Flag = "GXAutoRejoin" })
+
+local tIface = Window:CreateTab({ Name = "Interface", Icon = "settings" })
+local gKeys = tIface:CreateGroupbox({ Name = "Keybinds", Side = "Left" })
+gKeys:CreateKeybind({ Name = "Copy selection", CurrentKeybind = "C", Flag = "GXKeyCopy", Callback = copySelected })
+gKeys:CreateKeybind({ Name = "Paste mode", CurrentKeybind = "V", Flag = "GXKeyPaste", Callback = togglePaste })
+gKeys:CreateKeybind({ Name = "Rotate 90", CurrentKeybind = "R", Flag = "GXKeyRotate", Callback = rotateStep })
+gKeys:CreateKeybind({ Name = "Cancel paste", CurrentKeybind = "E", Flag = "GXKeyCancel", Callback = exitPaste })
+gKeys:CreateKeybind({ Name = "Select all", CurrentKeybind = "Q", Flag = "GXKeySelectAll", Callback = selectAllBuildings })
+gKeys:CreateKeybind({ Name = "Clear selection", CurrentKeybind = "X", Flag = "GXKeyClear", Callback = clearAndNotify })
+gKeys:CreateKeybind({ Name = "Fast delete", CurrentKeybind = "Delete", Flag = "GXKeyDelete", Callback = deleteSelected })
+gKeys:CreateKeybind({ Name = "Undo", CurrentKeybind = "Z", Flag = "GXKeyUndo", Callback = undoLast })
+local gLive = tIface:CreateGroupbox({ Name = "Live stats", Side = "Right" })
+statusMoney = gLive:CreateStatus({
+    Name = "Money",
+    Style = "Row",
+    Pin = true,
+    UpdateRate = 0.5,
+    Update = function()
+        if anonymousOn.Value then
+            return "hidden"
+        end
+        return tostring(math.floor(Money.Value))
+    end,
+})
+statusSelected = gLive:CreateStatus({
+    Name = "Selected",
+    Style = "Row",
+    UpdateRate = 0.25,
+    Update = function()
+        return selCount
+    end,
+})
+statusClipboard = gLive:CreateStatus({
+    Name = "Clipboard",
+    Style = "Row",
+    UpdateRate = 0.5,
+    Update = function()
+        if not clip then
+            return "empty"
+        end
+        return #clip.items .. " machines"
+    end,
+})
+statusBuilder = gLive:CreateStatus({
+    Name = "Builder",
+    Style = "Row",
+    Pin = true,
+    UpdateRate = 0.25,
+    Update = function()
+        return status
+    end,
+})
+local gLook = tIface:CreateGroupbox({ Name = "Look", Side = "Right" })
+gLook:CreateToggle({
+    Name = "Frosted glass effect",
+    Desc = "see-through window with background blur",
+    CurrentValue = false,
+    Flag = "GXGlass",
+    Callback = function(v)
+        setGlass(v == true)
+    end,
+})
+gLook:CreateButton({
+    Name = "Unload",
+    Style = "Danger",
+    Callback = function()
+        Window:Destroy()
+    end,
+})
+tIface:CreateThemeManager({ Name = "Themes", Side = "Left" })
+tIface:CreateConfigManager({ Name = "Configs", Side = "Right" })
+
+-- Loops and input. Connected after the tabs, because the handles above are filled in by then.
+local statTimer, pollTimer = 0, 0
+local lastFling = 0
+
+track(RunService.Heartbeat:Connect(function(dt)
+    local char = LP.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if hum and root then
+        if origWalk == nil then
+            origWalk = hum.WalkSpeed
+        end
+        if walkOn.Value then
+            hum.WalkSpeed = math.clamp(walkSpeed.Value, 16, 150)
+        end
+        if flyOn.Value then
+            local cf = WS.CurrentCamera.CFrame
+            local dir = Vector3.zero
+            if UIS:IsKeyDown(Enum.KeyCode.W) then
+                dir += cf.LookVector
+            end
+            if UIS:IsKeyDown(Enum.KeyCode.S) then
+                dir -= cf.LookVector
+            end
+            if UIS:IsKeyDown(Enum.KeyCode.D) then
+                dir += cf.RightVector
+            end
+            if UIS:IsKeyDown(Enum.KeyCode.A) then
+                dir -= cf.RightVector
+            end
+            if UIS:IsKeyDown(Enum.KeyCode.Space) then
+                dir += Vector3.yAxis
+            end
+            if UIS:IsKeyDown(Enum.KeyCode.LeftShift) then
+                dir -= Vector3.yAxis
+            end
+            if dir.Magnitude > 0 then
+                dir = dir.Unit
+            end
+            root.AssemblyLinearVelocity = dir * math.clamp(flySpeed.Value, 10, 300)
+        end
+    end
+
+    statTimer += dt
+    if statTimer >= 0.25 then
+        statTimer = 0
+        prune()
+    end
+
+    pollTimer += dt
+    if pollTimer >= 3 then
+        pollTimer = 0
+        if noPollutionOn.Value then
+            setPollution(true)
+        end
+    end
+end))
+
+track(RunService.RenderStepped:Connect(function()
+    if not pasting or #ghosts == 0 then
+        return
+    end
+    local base = basePoint()
+    if not base then
+        return
+    end
+    for _, g in ipairs(ghosts) do
+        if g.model.Parent then
+            pivotTo(g.model, base * g.relCF)
+        end
+    end
+end))
+
+track(RunService.Stepped:Connect(function()
+    if noclipOn.Value and LP.Character then
+        for _, p in ipairs(LP.Character:GetDescendants()) do
+            if p:IsA("BasePart") then
+                collideSet(p, false)
+            end
+        end
+    end
+    if antiFlingOn.Value and os.clock() - lastFling > 0.2 then
+        lastFling = os.clock()
+        for _, pl in ipairs(Players:GetPlayers()) do
+            if pl ~= LP and pl.Character then
+                for _, p in ipairs(pl.Character:GetDescendants()) do
+                    if p:IsA("BasePart") then
+                        collideSet(p, false)
+                    end
+                end
+            end
+        end
+    end
+end))
+
+track(UIS.JumpRequest:Connect(function()
+    if not infJumpOn.Value then
+        return
+    end
+    local char = LP.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if hum then
+        hum:ChangeState(Enum.HumanoidStateType.Jumping)
+    end
+end))
+
+track(LP.Idled:Connect(function()
+    if antiAfkOn.Value then
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.zero)
+    end
+end))
+
+track(GuiService.ErrorMessageChanged:Connect(function(msg)
+    if not autoRejoinOn.Value or rejoining or msg == nil or msg == "" then
+        return
+    end
+    rejoining = true
+    notify("error, rejoining in 3s", "Warning")
+    task.delay(3, function()
+        pcall(function()
+            TeleportService:Teleport(game.PlaceId, LP)
+        end)
+    end)
+end))
+
+track(UIS.InputBegan:Connect(function(input, gp)
+    if gp or input.UserInputType ~= Enum.UserInputType.MouseButton1 then
+        return
+    end
+    onMouseDown()
+end))
+
+track(UIS.InputChanged:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseMovement then
+        onMouseMove()
+    end
+end))
+
+track(UIS.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        onMouseUp()
+    end
+end))
+
+-- Clean unload: the library disconnects its own things, this stops ours and puts the game back.
+Window:OnUnload(function()
+    for _, c in ipairs(conns) do
+        c:Disconnect()
+    end
+    exitPaste()
+    clearSel()
+    restoreCollide()
+    setPollution(false)
+    setFps(false)
+    Lighting.GlobalShadows = origShadows
+    local char = LP.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if hum and origWalk then
+        hum.WalkSpeed = origWalk
+    end
+    selFolder:Destroy()
+    ghostFolder:Destroy()
+    boxGui:Destroy()
+end)
+
+Window:LoadAutoload()
+notify("loaded. copy C, paste mode V, undo Z", "Success")
