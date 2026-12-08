@@ -89,8 +89,8 @@ local rejoining = false
 local nameTags = {} -- building -> BillboardGui
 local currentCfg = nil -- last config loaded or saved in this session
 local DRAG_PX = 6
-local HIGHLIGHT_LIMIT = 200
-local NAME_CAP = 400
+local HIGHLIGHT_LIMIT = 1500
+local NAME_CAP = 3000
 local BUILD_DIR = "HawkTokaiLib/GraphyteBuilds"
 local CONFIG_DIR = "HawkTokaiLib/Graphyte/configs"
 local AUTOLOAD_PATH = "HawkTokaiLib/Graphyte/autoload.txt"
@@ -411,6 +411,88 @@ local function goToSelection()
     root.CFrame = CFrame.new(sum / n + Vector3.new(0, 8, 0))
 end
 
+-- Cost. Every machine is priced from its Shop module. The game does not tell the client how many
+-- machines are in stock, so the cost shown is the most a paste can cost: every machine bought at its price.
+local COST = { cache = {} }
+
+function COST.priceOf(cat, name)
+    local key = tostring(cat) .. "|" .. tostring(name)
+    if COST.cache[key] ~= nil then
+        return COST.cache[key]
+    end
+    local price = 0
+    local def = findDef(cat, name)
+    local shop = def and def:FindFirstChild("Shop")
+    if shop and shop:IsA("ModuleScript") then
+        local ok, data = pcall(require, shop)
+        if ok and typeof(data) == "table" and typeof(data.price) == "number" then
+            price = data.price
+        end
+    end
+    COST.cache[key] = price
+    return price
+end
+
+function COST.costOf(list)
+    local total = 0
+    for _, it in ipairs(list) do
+        total += COST.priceOf(it.cat, it.name)
+    end
+    return total
+end
+
+function COST.clipCost()
+    if not clip then
+        return 0
+    end
+    return COST.costOf(clip.items)
+end
+
+function COST.fmtMoney(n)
+    local s = string.format("%.0f", n)
+    local rev = string.gsub(string.reverse(s), "(%d%d%d)", "%1,")
+    local out = string.reverse(rev)
+    return (string.gsub(out, "^,", ""))
+end
+
+function COST.canAfford(cost, what)
+    if cost <= Money.Value or H.skipMoney.Value == true then
+        return true
+    end
+    notify(what .. " cần tối đa " .. COST.fmtMoney(cost) .. " tiền, đang có " .. COST.fmtMoney(Money.Value) .. ". chưa làm để tránh công trình dở dang", "Error")
+    return false
+end
+
+function COST.labelText()
+    if not clip then
+        return "clipboard trống"
+    end
+    local cost = COST.clipCost()
+    local state = cost <= Money.Value and "đủ tiền" or "THIẾU tiền"
+    return "dán tối đa " .. COST.fmtMoney(cost) .. " tiền | có " .. COST.fmtMoney(Money.Value) .. " | " .. state
+end
+
+-- Phone area select: two taps give two corners of a screen rectangle.
+local TAP = { areaFirst = nil }
+
+function TAP.selectInRect(a, b)
+    local minX, maxX = math.min(a.X, b.X), math.max(a.X, b.X)
+    local minY, maxY = math.min(a.Y, b.Y), math.max(a.Y, b.Y)
+    local cam = WS.CurrentCamera
+    local count = 0
+    for _, bld in ipairs(allBuildings()) do
+        local p = pivotOf(bld)
+        if p then
+            local sp, onScreen = cam:WorldToScreenPoint(p.Position)
+            if onScreen and sp.X >= minX and sp.X <= maxX and sp.Y >= minY and sp.Y <= maxY then
+                addSel(bld)
+                count += 1
+            end
+        end
+    end
+    return count
+end
+
 -- Ghosts and paste
 local function stripGhost(g)
     for _, d in ipairs(g:GetDescendants()) do
@@ -644,6 +726,9 @@ local function pasteNow()
     if gone or not (pasting and clip) or pasteBusy then
         return
     end
+    if not COST.canAfford(COST.clipCost(), "dán") then
+        return
+    end
     local base = basePoint()
     if not base then
         return
@@ -755,7 +840,7 @@ local function copySelected()
     end
     local links = buildLinks(valid)
     clip = { items = items, links = links }
-    notify("đã sao chép " .. #items .. " máy, " .. #links .. " dây và ống", "Success")
+    notify("đã sao chép " .. #items .. " máy, " .. #links .. " dây và ống. dán tối đa " .. COST.fmtMoney(COST.clipCost()) .. " tiền", "Success")
     if H.deselectAfterCopy.Value then
         clearSel()
     end
@@ -813,6 +898,9 @@ local function replaceSelected(typed)
     end
     local doBuy = H.autoBuy.Value == true
     local doConnect = H.autoConnect.Value == true
+    if not COST.canAfford(COST.priceOf(cat, def.Name) * #list, "thay máy") then
+        return
+    end
     status = "đang thay"
     task.spawn(function()
         for _, b in ipairs(list) do
@@ -877,6 +965,9 @@ local function moveSelected(offset)
         end
     end
     if #recs == 0 then
+        return
+    end
+    if not COST.canAfford(COST.costOf(recs), "dời máy") then
         return
     end
     local links = buildLinks(recs)
@@ -944,6 +1035,10 @@ local function undoLast()
     local rec = table.remove(undoStack)
     if not rec then
         notify("không có gì để hoàn tác", "Warning")
+        return
+    end
+    if (rec.kind == "delete" or rec.kind == "move") and not COST.canAfford(COST.costOf(rec.items), "hoàn tác") then
+        table.insert(undoStack, rec)
         return
     end
     local doConnect = H.autoConnect.Value == true
@@ -1122,6 +1217,133 @@ local function deleteSelectedBuild()
     saveBuilds()
     refreshBuildOptions()
     notify("đã xoá build " .. tostring(b.name))
+end
+
+-- Recorder. Start remembers every machine on the plot. Done saves the machines that are new since Start,
+-- with the links between them, as a build file. That file is a normal build: paste it from Thư viện.
+local REC = { active = false, base = {}, name = "" }
+
+function REC.text()
+    if not REC.active then
+        return "chưa ghi"
+    end
+    local news, cost = 0, 0
+    for _, b in ipairs(allBuildings()) do
+        if not REC.base[b] then
+            news += 1
+            cost += COST.priceOf(categoryOf(b), b:GetAttribute("Name"))
+        end
+    end
+    return "đang ghi: " .. news .. " máy mới, tối đa " .. COST.fmtMoney(cost) .. " tiền"
+end
+
+function REC.start()
+    if gone then
+        return
+    end
+    if REC.active then
+        notify("đang ghi rồi. bấm Xong hoặc Huỷ ghi", "Warning")
+        return
+    end
+    REC.base = {}
+    local had = 0
+    for _, b in ipairs(allBuildings()) do
+        REC.base[b] = true
+        had += 1
+    end
+    REC.name = (H.recName and H.recName.Get()) or ""
+    REC.active = true
+    print("[Graphyte] bắt đầu ghi build. có sẵn " .. had .. " máy trên đất, chỉ máy đặt từ bây giờ được lưu")
+    notify("bắt đầu ghi. đặt máy và nối dây ống trong game, xong thì bấm Xong", "Success")
+end
+
+function REC.cancel()
+    if gone then
+        return
+    end
+    REC.active = false
+    REC.base = {}
+    print("[Graphyte] đã huỷ ghi build")
+    notify("đã huỷ ghi")
+end
+
+-- Same shape as a copy: relative to the centre, links included.
+function REC.makeClip(list)
+    local valid = {}
+    local sum = Vector3.zero
+    for _, b in ipairs(list) do
+        local p = pivotOf(b)
+        if p then
+            sum += p.Position
+            table.insert(valid, { b = b, pv = p })
+        end
+    end
+    if #valid == 0 then
+        return nil
+    end
+    local anchor = CFrame.new(sum / #valid)
+    local items = {}
+    for _, v in ipairs(valid) do
+        table.insert(items, {
+            cat = categoryOf(v.b),
+            name = v.b:GetAttribute("Name"),
+            rel = { anchor:ToObjectSpace(v.pv):GetComponents() },
+        })
+    end
+    return { items = items, links = buildLinks(valid) }
+end
+
+function REC.done()
+    if gone then
+        return
+    end
+    if not REC.active then
+        notify("chưa bấm Bắt đầu ghi", "Warning")
+        return
+    end
+    REC.active = false
+    local news = {}
+    for _, b in ipairs(allBuildings()) do
+        if not REC.base[b] then
+            table.insert(news, b)
+        end
+    end
+    local name = (H.recName and H.recName.Get()) or ""
+    if name == "" then
+        name = REC.name
+    end
+    REC.base = {}
+    if #news == 0 then
+        notify("không có máy mới để lưu", "Warning")
+        return
+    end
+    task.spawn(function()
+        task.wait(0.5) -- the game creates a link a moment after a wire is placed
+        local data = REC.makeClip(news)
+        if not data then
+            notify("không lấy được máy để lưu", "Error")
+            return
+        end
+        if name == "" then
+            name = "ghi " .. tostring(os.time())
+        end
+        local safe = string.gsub(name, "[\\/:*?\"<>|]", "")
+        ensureDir(BUILD_DIR)
+        local path = BUILD_DIR .. "/" .. safe .. ".json"
+        local saved = false
+        if typeof(writefile) == "function" then
+            saved = pcall(writefile, path, HttpService:JSONEncode({ name = name, clip = data }))
+        end
+        table.insert(builds, { name = name, clip = data })
+        saveBuilds()
+        refreshBuildOptions()
+        clip = data
+        if pasting then
+            rebuildGhosts()
+        end
+        print("[Graphyte] đã lưu build '" .. name .. "': " .. #data.items .. " máy, " .. #data.links .. " dây/ống, tối đa " .. COST.fmtMoney(COST.costOf(data.items)) .. " tiền -> " .. (saved and path or "không ghi được file"))
+        notify("đã lưu build " .. name .. " (" .. #data.items .. " máy, " .. #data.links .. " dây/ống)", saved and "Success" or "Warning")
+    end)
 end
 
 -- Hex helpers for the codes (builds and settings)
@@ -1505,13 +1727,22 @@ local function refreshNameTags()
         end
         count += 1
         if not nameTags[b] then
-            local part = b:IsA("BasePart") and b or b:FindFirstChildWhichIsA("BasePart", true)
-            if part then
+            local p = pivotOf(b)
+            if p then
+                local anchor = Instance.new("Part")
+                anchor.Anchored = true
+                anchor.CanCollide = false
+                anchor.CanQuery = false
+                anchor.CanTouch = false
+                anchor.Transparency = 1
+                anchor.Size = Vector3.new(1, 1, 1)
+                anchor.CFrame = p
+                anchor.Parent = nameFolder
                 local gui = Instance.new("BillboardGui")
-                gui.Adornee = part
+                gui.Adornee = anchor
                 gui.AlwaysOnTop = true
                 gui.Size = UDim2.fromOffset(160, 22)
-                gui.StudsOffset = Vector3.new(0, 3, 0)
+                gui.StudsOffset = Vector3.new(0, 4, 0)
                 local text = Instance.new("TextLabel")
                 text.BackgroundTransparency = 1
                 text.Size = UDim2.fromScale(1, 1)
@@ -1521,8 +1752,8 @@ local function refreshNameTags()
                 text.Font = Enum.Font.GothamBold
                 text.Text = tostring(b:GetAttribute("Name"))
                 text.Parent = gui
-                gui.Parent = nameFolder
-                nameTags[b] = gui
+                gui.Parent = anchor
+                nameTags[b] = anchor
             end
         end
     end
@@ -1618,31 +1849,48 @@ local function onMouseUp()
     end
 end
 
--- Phone: a tap on a machine acts by the "Khi chạm" choice; in paste mode a tap moves the ghost.
+-- Phone taps. "Khi chạm vào máy" says what a tap does. In paste mode a tap moves the ghost,
+-- and places the copy at once when "Chạm để đặt máy khi dán" is on.
 local function onTap(pos, processed)
     if processed or gone then
         return
     end
     local cam = WS.CurrentCamera
     local res = rayCast(cam:ScreenPointToRay(pos.X, pos.Y))
-    if not res then
+    if pasting then
+        if res then
+            aimPos = res.Position
+            if H.tapPlace.Value == true then
+                placeHere()
+            end
+        end
         return
     end
-    if pasting then
-        aimPos = res.Position
+    local mode = H.tapMode.Get() or "Chạm để chọn / bỏ"
+    if mode == "Chọn vùng (2 chạm)" then
+        if TAP.areaFirst == nil then
+            TAP.areaFirst = pos
+            notify("chạm góc thứ hai của vùng")
+        else
+            local n = TAP.selectInRect(TAP.areaFirst, pos)
+            TAP.areaFirst = nil
+            notify("đã chọn " .. n .. " máy trong vùng", "Success")
+        end
+        return
+    end
+    if mode ~= "Chạm để chọn / bỏ" or not res then
         return
     end
     local b = buildingOf(res.Instance)
     if not b then
         return
     end
-    local mode = H.tapMode.Get() or "Chọn"
-    if mode == "Chọn" then
-        addSel(b)
-        lastTap = b
-    elseif mode == "Bỏ chọn" then
+    if selected[b] ~= nil then
         removeSel(b)
+    else
+        addSel(b)
     end
+    lastTap = b
 end
 
 -- Gỡ: stops everything Graphyte started and puts the game back. The tab stays, and every action does nothing.
@@ -1697,10 +1945,14 @@ gStart:CreateParagraph({
     Title = "Trên PC",
     Content = "Click trái để chọn máy, kéo chuột để chọn nhiều, giữ Ctrl để bỏ chọn. C sao chép, V bật chế độ dán rồi click để đặt, R xoay, E huỷ, Delete xoá nhanh, Z hoàn tác.",
 })
+gStart:CreateParagraph({
+    Title = "Ghi build",
+    Content = "Thư viện, mục Ghi build: bấm Bắt đầu ghi, tự xây trong game (đặt máy, nối dây ống), rồi bấm Xong. File build được lưu và dán lại được ở Thư viện.",
+})
 local gStart2 = tGuide:CreateGroupbox({ Name = "Trên điện thoại", Side = "Right" })
 gStart2:CreateParagraph({
     Title = "Chạm để làm",
-    Content = "Tab Chọn: để mục Khi chạm vào máy là Chọn, rồi chạm máy để chọn. Sao chép xong thì bấm Bật / tắt chế độ dán, chạm chỗ muốn đặt (bóng máy sẽ nằm đó), bấm Đặt tại đây. Xoá và thay máy phải bấm hai lần.",
+    Content = "Tab Chọn: mục Khi chạm vào máy có ba lựa chọn. Chạm để chọn / bỏ: chạm máy để thêm hoặc bỏ. Chọn vùng (2 chạm): chạm góc thứ nhất rồi góc thứ hai, mọi máy trong vùng được chọn. Sao chép xong, bấm Bật / tắt chế độ dán rồi chạm chỗ muốn đặt. Chạm để đặt máy khi dán bật thì máy đặt luôn. Tắt thì chạm chỉ đưa bóng máy tới đó, rồi bấm Đặt tại đây. Dán cần đủ tiền, dòng chi phí ở tab Sao chép cho biết trước. Xoá và thay máy phải bấm hai lần.",
 })
 gStart2:CreateParagraph({
     Title = "Không đụng vào",
@@ -1714,8 +1966,8 @@ gPick:CreateButton({ Name = "Chọn tất cả", Callback = selectAllBuildings }
 gPick:CreateButton({ Name = "Bỏ chọn hết", Callback = clearAndNotify })
 H.tapMode = gPick:CreateDropdown({
     Name = "Khi chạm vào máy (điện thoại)",
-    Options = { "Chọn", "Bỏ chọn", "Tắt" },
-    CurrentOption = "Chọn",
+    Options = { "Chạm để chọn / bỏ", "Chọn vùng (2 chạm)", "Tắt" },
+    CurrentOption = "Chạm để chọn / bỏ",
 })
 local gFast = tSelect:CreateGroupbox({ Name = "Chọn nhanh", Side = "Right" })
 H.typeDrop = gFast:CreateDropdown({ Name = "Loại máy", Options = typeOptions(), Searchable = true, MaxRows = 8 })
@@ -1746,6 +1998,9 @@ H.autoBuy = gPaste:CreateToggle({ Name = "Tự mua máy còn thiếu", CurrentVa
 H.autoConnect = gPaste:CreateToggle({ Name = "Tự nối dây và ống", CurrentValue = true })
 H.placeSpeed = gPaste:CreateSlider({ Name = "Tốc độ đặt", Range = { 1, 32 }, Increment = 1, CurrentValue = 8 })
 H.gridSnap = gPaste:CreateSlider({ Name = "Lưới (studs)", Range = { 1, 8 }, Increment = 1, CurrentValue = 4 })
+H.skipMoney = gPaste:CreateToggle({ Name = "Bỏ kiểm tra tiền (tự chịu rủi ro)", CurrentValue = false })
+H.tapPlace = gPaste:CreateToggle({ Name = "Chạm để đặt máy khi dán (điện thoại)", CurrentValue = true })
+H.labelCost = gPaste:CreateLabel({ Text = "đang tính chi phí...", Update = COST.labelText, UpdateRate = 1 })
 
 -- Sửa
 local gDel = tEdit:CreateGroupbox({ Name = "Xoá", Side = "Left" })
@@ -1797,6 +2052,14 @@ gCodes:CreateButton({
         importCode(H.codeInput.Get())
     end,
 })
+
+local gRec = tLibrary:CreateGroupbox({ Name = "Ghi build", Side = "Left" })
+gRec:CreateLabel("Bắt đầu ghi, rồi tự đặt máy và nối dây ống trong game. Xong thì bấm Xong: máy mới và dây ống giữa chúng được lưu thành file build.")
+H.recName = gRec:CreateInput({ Name = "Tên build", PlaceholderText = "tuỳ chọn" })
+gRec:CreateButton({ Name = "Bắt đầu ghi", Callback = REC.start })
+gRec:CreateButton({ Name = "Xong (lưu file)", Callback = REC.done })
+gRec:CreateButton({ Name = "Huỷ ghi", Style = "Danger", Callback = REC.cancel })
+H.recLabel = gRec:CreateLabel({ Text = "chưa ghi", Update = REC.text, UpdateRate = 1 })
 
 -- Di chuyển
 local gWalk = tMove:CreateGroupbox({ Name = "Đi bộ", Side = "Left" })
