@@ -1375,10 +1375,11 @@ oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
     return oldNamecall(self, ...)
 end))
 
--- ─── AUTO HIT (ported from the script that still works) ─────────────────────
--- Every 0.2s: find the RegisterHit remote of the tool the character holds, send every zombie in one call with its
--- Torso as the hit part (HumanoidRootPart when there is no Torso), and hit each bulwark from behind in its own call.
--- No budget gate, no line check, no Head: that is what the working script does.
+-- ─── AUTO HIT (the rules of the server RegisterHit, from the MTC) ───────────────────────────────
+-- The server drops the WHOLE call when the first part of one target fails its line check, and it skips a target
+-- without a PrimaryPart. So each target is checked here with the same ray before it goes into the call, and the part
+-- sent is the Torso (or the next part that passes). One call per tick. The budget is shown in the notification only:
+-- the server subtracts from "valid" and does not refuse at 0 by itself.
 
 local function getNamedFolder(...)
     local node = workspace
@@ -1402,23 +1403,14 @@ local function findRegisterHitEvent()
     return nil
 end
 
--- helpers the probe and the monitor use
-local function getSlotTool(slotName)
-    local char = lp.Character
-    return char and char:FindFirstChild(slotName) or nil
-end
-
-local function getSlotHitEvent(tool)
-    local se = tool and tool:FindFirstChild("ServerEvents")
-    local re = se and se:FindFirstChild("RegisterHit")
-    if re and re:IsA("RemoteEvent") then return re end
-    return nil
-end
-
+-- shots left: the server subtracts from "valid" (the MTC name); older builds used "fired_valid"
 local function getBudget(tool)
     local vals = tool and tool:FindFirstChild("Values")
-    local fv   = vals and vals:FindFirstChild("fired_valid")
-    if fv and fv:IsA("NumberValue") then return fv.Value end
+    if not vals then return nil end
+    for _, name in ipairs({ "valid", "fired_valid" }) do
+        local v = vals:FindFirstChild(name)
+        if v and v:IsA("NumberValue") then return v.Value end
+    end
     return nil
 end
 
@@ -1432,6 +1424,7 @@ local function kickReload(tool)
     if rl and rl:IsA("RemoteEvent") then pcall(function() rl:FireServer(false) end) end
 end
 
+-- alive is the game's own health (GAME, above), not the Humanoid's property
 local function isAliveNPC(npc)
     return GAME.alive(npc)
 end
@@ -1452,18 +1445,27 @@ local function buildCastResults(part)
     }
 end
 
--- the part the working script hits: Torso, HumanoidRootPart as the fallback
-local function autoHitPartOf(npc)
-    return npc:FindFirstChild("Torso") or npc:FindFirstChild("HumanoidRootPart")
+-- the first part of the target that passes the line check (the same ray the server casts), Torso first
+local function autoPartFor(npc)
+    for _, name in ipairs({ "Torso", "UpperTorso", "HumanoidRootPart" }) do
+        local p = npc:FindFirstChild(name)
+        if p and p:IsA("BasePart") and serverCastOk(npc, p) then return p end
+    end
+    return nil
 end
 
+-- the targets the server would accept, and how many were left out for each reason
 local function collectAutoTargets(wantZombies, wantBosses, wantBulwark)
     local out = {}
+    local skipped = { line = 0, primary = 0, alive = 0 }
     local function add(npc, kind)
         if Config.npcTypeOn[npc.Name] == false then return end
         if not npc:IsA("Model") or not npc:FindFirstChild("Humanoid") then return end
-        local part = autoHitPartOf(npc)
-        if part then table.insert(out, { model = npc, part = part, kind = kind }) end
+        if not isAliveNPC(npc) then skipped.alive = skipped.alive + 1; return end
+        if npc.PrimaryPart == nil then skipped.primary = skipped.primary + 1; return end
+        local part = autoPartFor(npc)
+        if not part then skipped.line = skipped.line + 1; return end
+        table.insert(out, { model = npc, part = part, kind = kind })
     end
     if wantZombies or wantBulwark then
         local enemies = getNamedFolder("Game", "Current", "Spawned", "NPCs", "enemies")
@@ -1483,25 +1485,29 @@ local function collectAutoTargets(wantZombies, wantBosses, wantBulwark)
             for _, npc in ipairs(bosses:GetChildren()) do add(npc, "boss") end
         end
     end
-    return out
+    return out, skipped
 end
 
+-- one call with every target that passed; each bulwark gets its own call from behind, with the check redone there
 local function fireAutoHits(hitEvent, targets)
     local char = lp.Character
     local charRoot = char and char:FindFirstChild("HumanoidRootPart")
     local originalCFrame = charRoot and charRoot.CFrame
-    -- bulwark: stand behind it for its own call, then go back
+    local sent = 0
     for _, t in ipairs(targets) do
         if t.kind == "bulwark" and charRoot then
             local backPos = getBulwarkBackPosition(t.model)
             if backPos then
                 pcall(function() charRoot.CFrame = CFrame.new(backPos, t.part.Position) end)
-                hitEvent:FireServer({ { amount = 1, target = t.model, is_friendly = false, part = t.part } }, {})
+                local part = autoPartFor(t.model)
+                if part then
+                    sent = sent + 1
+                    hitEvent:FireServer({ { amount = 1, target = t.model, is_friendly = false, part = part } }, {})
+                end
                 pcall(function() charRoot.CFrame = originalCFrame end)
             end
         end
     end
-    -- everything else goes in one call
     local normal = {}
     for _, t in ipairs(targets) do
         if t.kind ~= "bulwark" then
@@ -1510,27 +1516,36 @@ local function fireAutoHits(hitEvent, targets)
     end
     if #normal > 0 then
         hitEvent:FireServer(normal, {})
+        sent = sent + #normal
     end
+    return sent
 end
 
 task.spawn(function()
+    local noticeAt = 0
     while task.wait(0.2) do
-        local zombiesOn = Config.autoHit or Config.churchFarm
-        if zombiesOn or Config.hitBulwark or Config.hitBosses then
+        pcall(function()
+            local zombiesOn = Config.autoHit or Config.churchFarm
+            if not (zombiesOn or Config.hitBulwark or Config.hitBosses) then return end
             local hitEvent = findRegisterHitEvent()
-            if hitEvent then
-                local wantZombies = zombiesOn and not Config.bulwarkOnly
-                local wantBulwark = (Config.hitBulwark or zombiesOn) and true or false
-                local wantBosses  = Config.hitBosses and true or false
-                local targets = collectAutoTargets(wantZombies, wantBosses, wantBulwark)
-                if #targets > 0 then
-                    Config.sendingSource = "auto"
-                    local ok, err = pcall(fireAutoHits, hitEvent, targets)
-                    Config.sendingSource = "game"
-                    if not ok then warnOnce("auto hit", err) end
-                end
+            if not hitEvent then return end
+            local wantZombies = zombiesOn and not Config.bulwarkOnly
+            local wantBulwark = (Config.hitBulwark or zombiesOn) and true or false
+            local wantBosses = Config.hitBosses and true or false
+            local targets, skipped = collectAutoTargets(wantZombies, wantBosses, wantBulwark)
+            local tool = hitEvent.Parent and hitEvent.Parent.Parent
+            local budget = getBudget(tool)
+            if budget and budget < 1 then kickReload(tool) end
+            Config.sendingSource = "auto"
+            local okF, sent = pcall(fireAutoHits, hitEvent, targets)
+            Config.sendingSource = "game"
+            if not okF then warnOnce("auto hit", sent) end
+            if os.clock() - noticeAt > 3 then
+                noticeAt = os.clock()
+                notify(string.format("auto hit: sent %d | left out: line %d, no PrimaryPart %d, dead %d | valid %s",
+                    okF and sent or 0, skipped.line, skipped.primary, skipped.alive, tostring(budget)))
             end
-        end
+        end)
     end
 end)
 
@@ -2594,6 +2609,7 @@ end})
     end
     S_Head:AddToggle({ Name = 'Hit monitor (console)', Flag = 'HitMonitor', Default = false, Callback = function(v) Config.hitMonitor = v and true or false end })
     S_Head:AddButton({ Name = 'Test head vs body hits', Callback = function() task.spawn(runHitProbe) end })
+    S_Auto:AddToggle({ Name = 'Strict line check', Flag = 'StrictLine', Default = true, Callback = function(v) Config.strictLineCheck = v and true or false end })
 end
 
 -- VISUALS
