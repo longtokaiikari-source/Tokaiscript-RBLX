@@ -147,6 +147,48 @@ local Config = {
     -- Silent Aim dùng chung FOV với aimbot
 }
 
+-- ─── game health: the game's own value, not the Humanoid's Health property ─────────────────────
+-- The game keeps health in Humanoid.Values.Health, with the maximum in its Max child. The Humanoid's Health property
+-- is not kept up for zombies, so a bar that reads it stays full. The working script reads Values.Health first, and
+-- the ESP asks ESP.Adapter.Health / Alive first too, so zombies and players use the same value.
+local GAME = {}
+
+-- current and maximum from Humanoid.Values.Health (only when Max is above 0); nil when the game keeps none
+function GAME.health(model)
+    if typeof(model) ~= "Instance" then return nil end
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    local values = hum and hum:FindFirstChild("Values")
+    local hv = values and values:FindFirstChild("Health")
+    local maxV = hv and hv:FindFirstChild("Max")
+    if hv and maxV and (hv:IsA("NumberValue") or hv:IsA("IntValue")) and (maxV:IsA("NumberValue") or maxV:IsA("IntValue")) and maxV.Value > 0 then
+        return hv.Value, maxV.Value
+    end
+    return nil
+end
+
+-- alive: the game's health above 0; without the game's value, the Humanoid's
+function GAME.alive(model)
+    local current = GAME.health(model)
+    if current then return current > 0 end
+    local hum = typeof(model) == "Instance" and model:FindFirstChildOfClass("Humanoid") or nil
+    return hum ~= nil and hum.Health > 0
+end
+
+-- the ESP reads these first (ESP.Adapter); nil means "not the game's value", so the library uses the Humanoid
+if Library.ESP then
+    Library.ESP.Adapter = Library.ESP.Adapter or {}
+    Library.ESP.Adapter.Health = function(model)
+        local current, maximum = GAME.health(model)
+        if current then return current, maximum end
+        return nil
+    end
+    Library.ESP.Adapter.Alive = function(player, character)
+        if GAME.health(character) then return GAME.alive(character) end
+        return nil
+    end
+end
+-- ─── end of game health ───
+
 -- ─── helpers (after Config, before any code that calls them) ─────────────────
 local function notify(msg)
     local ok = pcall(function() Library:Notify({ Title = 'Tokai HUB', Content = tostring(msg), Duration = 3 }) end)
@@ -828,7 +870,7 @@ local function syncZombieESP()
         for _, npc in ipairs(container:GetChildren()) do
             if npc:IsA('Model') and not Players:GetPlayerFromCharacter(npc) and Config.npcTypeOn[npc.Name] ~= false then
                 local hum = npc:FindFirstChildOfClass('Humanoid')
-                if hum and hum.Health > 0 then
+                if hum and GAME.alive(npc) then
                     alive[npc] = true
                     local rec = zombieObjs[npc]
                     if not rec or rec.ver ~= zombieVer then
@@ -1333,11 +1375,10 @@ oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
     return oldNamecall(self, ...)
 end))
 
--- ─── AUTO HIT ─────────────────────────────────────────────────────────────────
--- Budget = fired_valid of the tool; melee is free. Only parts that pass the line check are sent: the server drops
--- the whole RegisterHit call when one target fails it.
-
-local HIT_SLOTS = {"primary", "secondary", "melee"}
+-- ─── AUTO HIT (ported from the script that still works) ─────────────────────
+-- Every 0.2s: find the RegisterHit remote of the tool the character holds, send every zombie in one call with its
+-- Torso as the hit part (HumanoidRootPart when there is no Torso), and hit each bulwark from behind in its own call.
+-- No budget gate, no line check, no Head: that is what the working script does.
 
 local function getNamedFolder(...)
     local node = workspace
@@ -1347,18 +1388,21 @@ local function getNamedFolder(...)
     return node
 end
 
--- CanSourceAttackTarget is in ReplicatedStorage, so the client can require it. It is the server's own check.
-local canAttackFn = nil
-local function getCanAttack()
-    if canAttackFn == nil then
-        local ok, fn = pcall(function()
-            return require(game:GetService("ReplicatedStorage").Functions.Gameplay.DamageSystem.GetValues.CanSourceAttackTarget)
-        end)
-        canAttackFn = ok and fn or false
+-- RegisterHit of the tool the character holds: any child with ServerEvents.RegisterHit
+local function findRegisterHitEvent()
+    local char = lp.Character
+    if not char then return nil end
+    for _, child in ipairs(char:GetChildren()) do
+        local se = child:FindFirstChild("ServerEvents")
+        if se then
+            local re = se:FindFirstChild("RegisterHit")
+            if re and re:IsA("RemoteEvent") then return re end
+        end
     end
-    return canAttackFn
+    return nil
 end
 
+-- helpers the probe and the monitor use
 local function getSlotTool(slotName)
     local char = lp.Character
     return char and char:FindFirstChild(slotName) or nil
@@ -1371,7 +1415,6 @@ local function getSlotHitEvent(tool)
     return nil
 end
 
--- fired_valid: RegisterHit calls the server still accepts for this tool (each call -1, ReloadAmmo adds back)
 local function getBudget(tool)
     local vals = tool and tool:FindFirstChild("Values")
     local fv   = vals and vals:FindFirstChild("fired_valid")
@@ -1390,34 +1433,9 @@ local function kickReload(tool)
 end
 
 local function isAliveNPC(npc)
-    local hum = npc:FindFirstChildOfClass("Humanoid")
-    return hum ~= nil and hum.Health > 0
+    return GAME.alive(npc)
 end
 
--- Same conditions the server checks: PrimaryPart and CanSourceAttackTarget(attacker, target, true)
-local function isValidTarget(npc)
-    if not npc:IsA("Model") or npc.PrimaryPart == nil then return false end
-    if not isAliveNPC(npc) then return false end
-    local fn = getCanAttack()
-    if fn then
-        local ok, res = pcall(fn, lp.Character, npc, true)
-        if not (ok and res) then return false end
-    end
-    return true
-end
-
--- The line check is a raycast, so the chosen part is kept for a short time per target
-local hitPartCache = {}
-local function getAutoHitPart(npc)
-    local now = os.clock()
-    local rec = hitPartCache[npc]
-    if rec and now - rec.t < 0.25 and rec.part and rec.part.Parent then return rec.part end
-    local part = pickHitPart(npc)
-    hitPartCache[npc] = { part = part, t = now }
-    return part
-end
-
--- cast_results matches GetRaycastInfoTableFromRaycastResults: {part, pos, normal, material, distance}
 local function buildCastResults(part)
     local cam    = workspace.CurrentCamera
     local origin = cam and cam.CFrame.Position or part.Position
@@ -1434,15 +1452,19 @@ local function buildCastResults(part)
     }
 end
 
-local function collectHitTargets(wantZombies, wantBosses, wantBulwark)
+-- the part the working script hits: Torso, HumanoidRootPart as the fallback
+local function autoHitPartOf(npc)
+    return npc:FindFirstChild("Torso") or npc:FindFirstChild("HumanoidRootPart")
+end
+
+local function collectAutoTargets(wantZombies, wantBosses, wantBulwark)
     local out = {}
     local function add(npc, kind)
         if Config.npcTypeOn[npc.Name] == false then return end
-        if not isValidTarget(npc) then return end
-        local part = getAutoHitPart(npc)
+        if not npc:IsA("Model") or not npc:FindFirstChild("Humanoid") then return end
+        local part = autoHitPartOf(npc)
         if part then table.insert(out, { model = npc, part = part, kind = kind }) end
     end
-
     if wantZombies or wantBulwark then
         local enemies = getNamedFolder("Game", "Current", "Spawned", "NPCs", "enemies")
         if enemies then
@@ -1455,136 +1477,59 @@ local function collectHitTargets(wantZombies, wantBosses, wantBulwark)
             end
         end
     end
-
-    if wantZombies then
-        local ragdolls = getNamedFolder("Game", "Spawned", "Ragdolls") or getNamedFolder("Game", "Current", "Spawned", "Ragdolls")
-        local corpses  = getNamedFolder("Game", "Current", "Scene", "Map", "Corpses")
-        if ragdolls then
-            for _, npc in ipairs(ragdolls:GetChildren()) do add(npc, "zombie") end
-        end
-        if corpses then
-            for _, npc in ipairs(corpses:GetChildren()) do add(npc, "zombie") end
-        end
-    end
-
     if wantBosses then
         local bosses = getNamedFolder("Game", "Current", "Spawned", "NPCs", "bosses")
         if bosses then
             for _, npc in ipairs(bosses:GetChildren()) do add(npc, "boss") end
         end
     end
-
     return out
 end
 
-local function fireHits(targets)
-    if #targets == 0 then return end
+local function fireAutoHits(hitEvent, targets)
     local char = lp.Character
-    if not char then return end
-
-    -- each enabled slot with a tool and budget is one "channel"
-    local channels = {}
-    for _, slotName in ipairs(HIT_SLOTS) do
-        local enabled = (slotName == "primary" and Config.hitPrimary)
-            or (slotName == "secondary" and Config.hitSecondary)
-            or (slotName == "melee" and Config.hitMelee)
-        if enabled then
-            local tool  = getSlotTool(slotName)
-            local event = getSlotHitEvent(tool)
-            if event then
-                local isMelee = (slotName == "melee")
-                local budget  = isMelee and math.huge or (getBudget(tool) or 0)
-                if budget < 1 then
-                    kickReload(tool)
-                else
-                    table.insert(channels, { event = event, isMelee = isMelee, remaining = budget })
-                end
-            end
-        end
-    end
-    if #channels == 0 then return end
-
-    local normalHits, bulwarkHits = {}, {}
+    local charRoot = char and char:FindFirstChild("HumanoidRootPart")
+    local originalCFrame = charRoot and charRoot.CFrame
+    -- bulwark: stand behind it for its own call, then go back
     for _, t in ipairs(targets) do
-        -- re-check at send time: a cached part may no longer pass
-        local part = t.part
-        if not serverCastOk(t.model, part) then part = pickHitPart(t.model) end
-        if part then
-            local cast = buildCastResults(part)
-            if cast.distance <= Config.autoHitRange then
-                local entry = {
-                    cast_results = cast,
-                    part         = part,
-                    amount       = 1,
-                    is_friendly  = false,
-                    target       = t.model,
-                }
-                if t.kind == "bulwark" then
-                    table.insert(bulwarkHits, entry)
-                else
-                    table.insert(normalHits, entry)
-                end
+        if t.kind == "bulwark" and charRoot then
+            local backPos = getBulwarkBackPosition(t.model)
+            if backPos then
+                pcall(function() charRoot.CFrame = CFrame.new(backPos, t.part.Position) end)
+                hitEvent:FireServer({ { amount = 1, target = t.model, is_friendly = false, part = t.part } }, {})
+                pcall(function() charRoot.CFrame = originalCFrame end)
             end
         end
     end
-
-    for _, ch in ipairs(channels) do
-        -- one RegisterHit call = one budget point, so every normal target goes into one call
-        if #normalHits > 0 and ch.remaining >= 1 then
-            ch.remaining = ch.remaining - 1
-            pcall(function()
-                if ch.isMelee then
-                    ch.event:FireServer(normalHits, {}, nil, true, false)
-                else
-                    ch.event:FireServer(normalHits, {})
-                end
-            end)
+    -- everything else goes in one call
+    local normal = {}
+    for _, t in ipairs(targets) do
+        if t.kind ~= "bulwark" then
+            table.insert(normal, { amount = 1, target = t.model, is_friendly = false, part = t.part })
         end
-        for _, entry in ipairs(bulwarkHits) do
-            if ch.remaining < 1 then break end
-            local root    = char:FindFirstChild("HumanoidRootPart")
-            local backPos = getBulwarkBackPosition(entry.target)
-            if root and backPos then
-                local original = root.CFrame
-                pcall(function() root.CFrame = CFrame.new(backPos, entry.part.Position) end)
-                -- the line check depends on where we stand now, so pick the part again from the new spot
-                local part = pickHitPart(entry.target)
-                if part then
-                    ch.remaining = ch.remaining - 1
-                    local hit = {
-                        cast_results = buildCastResults(part),
-                        part         = part,
-                        amount       = 1,
-                        is_friendly  = false,
-                        target       = entry.target,
-                    }
-                    pcall(function()
-                        if ch.isMelee then
-                            ch.event:FireServer({ hit }, {}, nil, true, false)
-                        else
-                            ch.event:FireServer({ hit }, {})
-                        end
-                    end)
-                end
-                pcall(function() root.CFrame = original end)
-            end
-        end
+    end
+    if #normal > 0 then
+        hitEvent:FireServer(normal, {})
     end
 end
 
 task.spawn(function()
-    while task.wait(0.1) do
-        local zombiesOn   = Config.autoHit or Config.churchFarm
-        local wantZombies = zombiesOn and not Config.bulwarkOnly
-        local wantBulwark = (Config.hitBulwark or zombiesOn) and true or false
-        local wantBosses  = Config.hitBosses and true or false
-        if wantZombies or wantBulwark or wantBosses then
-            Config.sendingSource = "auto"
-            local okA, errA = pcall(function()
-                fireHits(collectHitTargets(wantZombies, wantBosses, wantBulwark))
-            end)
-            if not okA then warnOnce("auto hit", errA) end
-            Config.sendingSource = "game"
+    while task.wait(0.2) do
+        local zombiesOn = Config.autoHit or Config.churchFarm
+        if zombiesOn or Config.hitBulwark or Config.hitBosses then
+            local hitEvent = findRegisterHitEvent()
+            if hitEvent then
+                local wantZombies = zombiesOn and not Config.bulwarkOnly
+                local wantBulwark = (Config.hitBulwark or zombiesOn) and true or false
+                local wantBosses  = Config.hitBosses and true or false
+                local targets = collectAutoTargets(wantZombies, wantBosses, wantBulwark)
+                if #targets > 0 then
+                    Config.sendingSource = "auto"
+                    local ok, err = pcall(fireAutoHits, hitEvent, targets)
+                    Config.sendingSource = "game"
+                    if not ok then warnOnce("auto hit", err) end
+                end
+            end
         end
     end
 end)
@@ -1622,6 +1567,14 @@ do
         return table.concat(lines, " | ")
     end
 
+    -- current health the game shows: its own Values.Health, or the Humanoid's when the game keeps none
+    local function hpNow(npc)
+        local cur = GAME.health(npc)
+        if cur then return cur end
+        local hum = npc:FindFirstChildOfClass("Humanoid")
+        return hum and hum.Health or nil
+    end
+
     runHitProbe = function()
         if probeRunning then return end
         probeRunning = true
@@ -1635,10 +1588,10 @@ do
         local ok, err = pcall(function()
             local char = lp.Character
             local root = char and char:FindFirstChild("HumanoidRootPart")
-            local tool = getSlotTool("primary")
-            local event = getSlotHitEvent(tool)
+            local event = findRegisterHitEvent()
+            local tool = event and event.Parent and event.Parent.Parent
             if not (root and event) then
-                notify("probe: hold a primary weapon first")
+                notify("probe: hold a weapon first")
                 return
             end
             local enemies = getNamedFolder("Game", "Current", "Spawned", "NPCs", "enemies")
@@ -1654,7 +1607,8 @@ do
                 return
             end
             print(string.format("[probe] target %s at %d studs", best.Name, math.floor(bestDist)))
-            for _, partName in ipairs({ "Head", "UpperTorso", "Torso", "HumanoidRootPart" }) do
+            local tested = {}
+            for _, partName in ipairs({ "Head", "Torso", "UpperTorso", "HumanoidRootPart" }) do
                 local p = best:FindFirstChild(partName)
                 if p and p:IsA("BasePart") and isAliveNPC(best) then
                     if (getBudget(tool) or 0) < 1 then
@@ -1667,22 +1621,41 @@ do
                     Config.strictLineCheck = true
                     local strict = serverCastOk(best, p)
                     Config.strictLineCheck = saveStrict
+                    local hpBefore = hpNow(best)
                     local before = snapshotNumbers(best)
                     pcall(function()
                         event:FireServer({ {
-                            target      = best,
-                            part        = p,
+                            target       = best,
+                            part         = p,
                             cast_results = buildCastResults(p),
-                            amount      = 1,
-                            is_friendly = false,
+                            amount       = 1,
+                            is_friendly  = false,
                         } }, {})
                     end)
-                    task.wait(0.45)
+                    task.wait(0.8)
+                    local hpAfter = hpNow(best)
                     local after = snapshotNumbers(best)
-                    print(string.format("[probe] %-16s line A=%s A+B=%s | %s",
-                        partName, tostring(aOnly), tostring(strict), diffNumbers(before, after)))
+                    tested[partName] = { before = hpBefore, after = hpAfter }
+                    print(string.format("[probe] %-16s line A=%s A+B=%s | health %s->%s | %s",
+                        partName, tostring(aOnly), tostring(strict), tostring(hpBefore), tostring(hpAfter), diffNumbers(before, after)))
                 end
             end
+            local function hurt(name)
+                local t = tested[name]
+                return t ~= nil and t.before ~= nil and t.after ~= nil and t.after < t.before
+            end
+            local msg
+            if tested.Head == nil then
+                msg = "probe: could not test the Head (missing, or the zombie died first)"
+            elseif hurt("Head") then
+                msg = "probe: HEAD hits do damage here"
+            elseif hurt("Torso") or hurt("UpperTorso") or hurt("HumanoidRootPart") then
+                msg = "probe: HEAD hits do NOT damage, body hits do"
+            else
+                msg = "probe: no hit lowered the health (health may not be readable here)"
+            end
+            print("[probe] verdict: " .. msg)
+            notify(msg)
         end)
         if not ok then warn("[probe] " .. tostring(err)) end
         Config.autoHit, Config.churchFarm, Config.headForce = saved.autoHit, saved.churchFarm, saved.headForce
@@ -2536,7 +2509,6 @@ do -- Combat tab: one page per feature, one box per group
     local S_Aim    = DrawSection(CombatAimbot, 'Aimbot', 'left')
     local S_Silent = DrawSection(CombatSilent, 'Silent Aim', 'left')
     local S_Auto   = DrawSection(CombatAuto, 'Auto Hit', 'left')
-    local S_Slots  = DrawSection(CombatAuto, 'Hit Slots', 'right')
     local S_Head   = DrawSection(CombatHead, 'Head Force', 'left')
     local S_Rate   = DrawSection(CombatGuns, 'Rate of Fire', 'left')
     local S_Melee  = DrawSection(CombatGuns, 'Pump & Melee', 'right')
@@ -2567,9 +2539,6 @@ S_Acc:AddToggle({Name='No Spread',  Flag='NoSpread',  Default=false, Callback=fu
 S_Aim:AddToggle({Name='Aim Hotkey (E)', Flag='AimHotkey', Default=true, Callback=function(v) Config.aimHotkey=v; if aimbotToggle then Window:BindToggle(aimbotToggle, v and Config.aimKey or nil, "Toggle") end end})
 S_Aim:AddSlider({Name='Aim Max Dist (0=off)', Flag='AimMaxDist',  Default=200, Min=0, Max=1000, Rounding=0, Suffix=' st', Callback=function(v) Config.aimMaxDistance=math.floor(v) end})
 S_Auto:AddToggle({Name='Bulwark Only',         Flag='BulwarkOnly', Default=false,     Callback=function(v) Config.bulwarkOnly=v end})
-S_Slots:AddToggle({Name='Primary AutoHit',   Flag='HitPrimary',   Default=true,  Callback=function(v) Config.hitPrimary=v end})
-S_Slots:AddToggle({Name='Secondary AutoHit', Flag='HitSecondary', Default=true,  Callback=function(v) Config.hitSecondary=v end})
-S_Slots:AddToggle({Name='Melee AutoHit',     Flag='HitMelee',     Default=true,  Callback=function(v) Config.hitMelee=v end})
 S_Auto:AddToggle({Name='Auto Hit Bosses',   Flag='HitBosses',    Default=false, Callback=function(v) Config.hitBosses=v end})
 S_Auto:AddToggle({Name='Auto Bulwark Hit',  Flag='HitBulwark',   Default=false, Callback=function(v) Config.hitBulwark=v end})
 S_Head:AddToggle({Name='Head Force', Flag='HeadForce', Default=false, Callback=function(v) Config.headForce=v end})
@@ -2623,10 +2592,8 @@ end})
         S_Types:AddToggle({ Name = t[2], Flag = 'HitType_' .. t[1], Default = true,
             Callback = function(v) Config.npcTypeOn[t[1]] = v and true or false end })
     end
-    S_Auto:AddToggle({ Name = 'Strict line check', Flag = 'StrictLine', Default = true,
-        Callback = function(v) Config.strictLineCheck = v and true or false end })
     S_Head:AddToggle({ Name = 'Hit monitor (console)', Flag = 'HitMonitor', Default = false, Callback = function(v) Config.hitMonitor = v and true or false end })
-    S_Head:AddButton({ Name = 'Probe hit parts (console)', Callback = function() task.spawn(runHitProbe) end })
+    S_Head:AddButton({ Name = 'Test head vs body hits', Callback = function() task.spawn(runHitProbe) end })
 end
 
 -- VISUALS
