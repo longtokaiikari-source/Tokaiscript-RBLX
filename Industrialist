@@ -12,7 +12,7 @@
 --   PlacementSystem.PipeBind    InvokeServer(pipeA, pipeB, nil), false = failed
 -- A machine is Workspace.Plots.<Category>.<model> with attribute "Name" = building def name.
 -- A link is an ObjectValue in <connector>.Power.Buffer or <pipe>.Pipe.PipeDecorations, named by the
--- world point where the link sits. Two connectors that hold the same point are the two ends of one link.
+--  point where the link sits. Two connectors that hold the same point are the two ends of one link.
 
 local LIB_URL = "https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/refs/heads/main/Source.luau"
 
