@@ -90,6 +90,7 @@ do
 	Library.IsMobile = false
 	Library.CornerRadius = 10
 	Library.Floats = Instance.new("Folder")
+	Library.ScreenGui = Instance.new("ScreenGui") -- unparented: loops over it see nothing
 	Library.ImageManager = { GetAsset = function() return nil end, AddAsset = function() end }
 
 	local function fire(listeners, value)
@@ -334,6 +335,7 @@ do
 	function Library:CreateLoading()
 		return setmetatable({}, {
 			__index = function(_, k)
+				if k == "ScreenGui" then return Library.ScreenGui end
 				if k:sub(1, 3) == "Set" or k == "Finish" or k == "Destroy" then
 					return function() end
 				end
