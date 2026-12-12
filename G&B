@@ -3026,7 +3026,7 @@ do
 		if (humanoidRootPart.Position - obj44:GetPivot().Position).Magnitude > 10 then
 			return
 		end
-		pcall(flag25.FireServer, flag25, "Swing", "Over")
+		pcall(flag25.FireServer, flag25, "Swing", "Over", "Up")
 
 		for i = 1, #list7, 25 do
 			for i2 = i, min(i + 25 - 1, #list7) do
@@ -3751,7 +3751,7 @@ do
 						if activeZone.barrelObj and activeZone.barrelObj.Parent then
 							local value55 = activeZone.attacks[list1.autoBarrel.idx]
 							pcall(value54.FireServer, value54, "PrepareSwing")
-							pcall(value54.FireServer, value54, "Swing", "Side")
+							pcall(value54.FireServer, value54, "Swing", "Side", "Right")
 							pcall(value54.FireServer, value54, "WeaponHitEvent", activeZone.barrelObj, value55.dir, value55.pos)
 						end
 
@@ -3901,7 +3901,7 @@ do
 		end
 		obj45:FireServer("PrepareSwing")
 		task.wait(0.02)
-		obj45:FireServer("Swing", "Side")
+		obj45:FireServer("Swing", "Side", "Right")
 		task.wait(0.02)
 		obj45:FireServer("HitCon", param14, param15, param16)
 	end
@@ -4010,7 +4010,7 @@ do
 		list1.autoLeipzigBarricade._tmp.normal = Vector3.new(0.2588048, 0, 0.9659296)
 		obj46:FireServer("PrepareSwing")
 		task.wait(0.02)
-		obj46:FireServer("Swing", "Side")
+		obj46:FireServer("Swing", "Side", "Right")
 		task.wait(0.02)
 		obj46:FireServer("HitCon", flag27, list1.autoLeipzigBarricade._tmp.hitPos, list1.autoLeipzigBarricade._tmp.normal)
 	end
@@ -4108,7 +4108,7 @@ do
 		list1.autoCopenhagenGate._tmp.normal = Vector3.new(0.90587777, 0.03483456, -0.42210424)
 		obj47:FireServer("PrepareSwing")
 		task.wait(0.02)
-		obj47:FireServer("Swing", "Thrust")
+		obj47:FireServer("Swing", "Down", "Down")
 		task.wait(0.02)
 		obj47:FireServer("HitCon", flag28, list1.autoCopenhagenGate._tmp.hitPos, list1.autoCopenhagenGate._tmp.normal)
 	end
@@ -4368,7 +4368,7 @@ do
 				obj49:FireServer("PrepareSwing")
 			end,
 			function()
-				obj49:FireServer("Swing", "Over")
+				obj49:FireServer("Swing", "Over", "Up")
 			end,
 			function()
 				obj49:FireServer("HitCon", obj50:GetChildren()[2], Vector3.new(-149.42076, 31.076683, -1354.8972), Vector3.new(-2.0772219e-05, 1, 7.6293945e-05))
@@ -4860,7 +4860,7 @@ do
 						pcall(function()
 							autoAttackDo:FireServer("PrepareSwing")
 							task.wait(0.02)
-							autoAttackDo:FireServer("Swing", "Side")
+							autoAttackDo:FireServer("Swing", "Side", "Right")
 							task.wait(0.02)
 							autoAttackDo:FireServer("HitCon", first1.part, position, unit)
 						end)
@@ -6049,7 +6049,7 @@ list8.toggleMelee = function(meleeEnabled)
 												if head then
 													pcall(function()
 														remoteEvent:FireServer("PrepareSwing")
-														remoteEvent:FireServer("Swing", "Side")
+														remoteEvent:FireServer("Swing", "Side", "Right")
 														remoteEvent:FireServer("HitPlayer", humanoid, head.Position)
 													end)
 												end
@@ -7352,8 +7352,8 @@ do
 		end
 
 		pcall(function()
-			remoteEvent:FireServer("Swing", "Side")
-			remoteEvent:FireServer("HitZombie", instance16, head.Position, true)
+			list1.fireSwing(remoteEvent, "Side", "Right")
+			list1.fireZombieHit(remoteEvent, instance16, (humanoidRootPart or head).Position, "Right", false)
 		end)
 
 		return true
