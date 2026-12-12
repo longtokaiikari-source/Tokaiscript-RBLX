@@ -1,8 +1,3 @@
--- BRM5 MOBILE build (touch). Differences from the PC build: FOV, aim lock and crosshair sit on the
--- screen centre; keybind gates are open (the feature toggle is the switch); fly steers with the
--- thumbstick and camera pitch; triggerbot hold gate is open; keybind defaults show None.
--- HawkTokaiLib facade: Linoria-shaped calls (AddToggle, OnChanged, SetValue, AddKeyPicker,
--- Toggles/Options registries) mapped onto HawkTokaiLib so the feature code below keeps its shape.
 local Library, Toggles, Options = {}, {}, {}
 local HawkLib, HawkWindow = nil, nil
 getgenv().Toggles, getgenv().Options = Toggles, Options
@@ -14,10 +9,8 @@ do
         pcall(function() previousWindow:Destroy() end)
     end
     HawkLib = assert(loadstring(game:HttpGet(HawkSourceUrl), 'HawkTokaiLib.luau'))()
-    -- The config addon: the Configs group, the Overlays and Font groups beside it, and the autoload. Loaded right after the library.
     local HawkConfigUrl = 'https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/main/addons/Config.luau'
     assert(loadstring(game:HttpGet(HawkConfigUrl), 'HawkConfig.luau'))()(HawkLib)
-    -- The ESP module takes the library and returns its ESP table. It is built onto the window in the Visuals block.
     local HawkEspUrl = 'https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/main/ESP.luau'
     Library.ESP = assert(loadstring(game:HttpGet(HawkEspUrl), 'HawkESP.luau'))()(HawkLib)
 
@@ -38,7 +31,6 @@ do
         typingUntil = os.clock() + 0.15
     end))
 
-    -- The library's own check: a visible focused text box counts; a hidden one that kept the focus is let go.
     function Library:IsTyping()
         local ok, typing = pcall(HawkLib._typing)
         if ok and typing then
@@ -181,7 +173,6 @@ do
         self.hawk:Refresh(list or {}, true)
     end
 
-    -- The library keeps the state for Toggle, Hold and Always, mouse buttons and numpad twins included.
     function KeyPickerMethods:GetState()
         return self.hawk:GetState() == true
     end
@@ -192,8 +183,33 @@ do
         return buildColorPicker(self._container, flag, opts or {})
     end
 
-    function ToggleMethods:AddKeyPicker(flag, opts)
-        return buildKeyPicker(self._container, flag, opts or {})
+    function ToggleMethods:AddKeyPicker(first, second)
+        local flag, opts
+        if type(first) == 'table' then
+            flag, opts = first.Flag, first
+        else
+            flag, opts = first, second or {}
+        end
+        local text = opts.Text or opts.Name or flag or 'Keybind'
+        local e = newElement('KeyPicker', { _container = self._container, _mode = opts.Mode or 'Toggle' }, KeyPickerMethods)
+        e.hawk = self.hawk:AddKeyPicker({
+            Name = text,
+            Default = opts.Default,
+            Mode = e._mode,
+            Flag = flag,
+            Callback = function() fire(e._changed, e.Value) end,
+        })
+        e._read = function()
+            return e.hawk:GetValue()
+        end
+        e._write = function(value)
+            e.hawk:Set(value)
+        end
+        if type(opts.Callback) == 'function' then
+            table.insert(e._changed, opts.Callback)
+        end
+        register(Options, flag, e)
+        return e
     end
 
     buildToggle = function(container, flag, opts)
@@ -320,8 +336,6 @@ do
     buildKeyPicker = function(container, flag, opts)
         local text = opts.Text or opts.Name or flag or 'Keybind'
         local e = newElement('KeyPicker', { _container = container, _mode = opts.Mode or 'Toggle' }, KeyPickerMethods)
-        -- The library keeps the state: Toggle flips on a press, Hold follows the key or button until it is up, Always
-        -- holds on. The Mode dropdown is the one place the mode is set, so the chip's right-click mode rows are hidden.
         e.hawk = container.Hawk:Keybind({
             Name = text,
             Default = opts.Default,
@@ -478,7 +492,6 @@ do
     local WindowMethods = {}
     WindowMethods.__index = WindowMethods
 
-    -- Icon and Desc are the Hawk tab options: the sidebar icon and the line under the name.
     function WindowMethods:AddTab(name, icon, desc)
         return wrap(self.Hawk:Tab({ Name = name, Icon = icon, Desc = desc }))
     end
@@ -545,7 +558,7 @@ function Fonts.Resolve(name)
 end
 
 HawkWindow = HawkLib:CreateWindow({
-    Name = 'Tokaihub | BRM5 v1.5.1 gen3 Mobile',
+    Name = 'Tokaihub | BRM5 Gen 3 v1.5.2 Mobile',
     Size = UDim2.fromOffset(568, 660),
     ToggleButton = { Platform = 'Both', Icon = 'layout-grid' },
     Backdrop = { Weather = 'None', Tint = 0.45 },
@@ -563,7 +576,6 @@ local Tabs = {
     ['UI Settings'] = Window:AddTab('UI Settings', 'settings', 'Menu, configs and themes'),
 }
 
--- Hawk tabs with subtabs only take groupboxes inside those subtabs, so every feature group lives in one.
 local MainSilent = Tabs.Main:AddSubTab('Silent Aim')
 local MainTrigger = Tabs.Main:AddSubTab('Triggerbot')
 local RageGeneral = Tabs.Ragebot:AddSubTab('General')
@@ -584,22 +596,21 @@ local Silent = {
     GradientSpin=false,GradientSpinSpeed=1,
     GradientColorA=Color3.fromRGB(224,224,224),GradientColorB=Color3.fromRGB(120,120,120),
     AutoPrediction=true,BulletDropCompensation=true,
-    -- Extended aim features (Zeth)
-    LockMode="Sticky",         -- "Sticky" | "Dynamic" | "Manual"
-    TargetPriority="Closest to Aim", -- "Closest to Aim" | "Closest Distance" | "Lowest HP"
-    SelectionRef="Crosshair",  -- "Crosshair" | "Mouse Cursor"
-    LockKey="Q",               -- Manual mode key
-    LockRadius=140,            -- Manual mode search radius (px)
-    DynamicHysteresis=24,      -- Dynamic switch threshold (px)
-    AimSmooth=false,           -- Smooth aim enabled
-    AimSmoothFactor=7,         -- Smooth factor (1-15)
-    AimDeadzone=2,             -- Min px to move per frame
-    AimMaxStep=28,             -- Max px to move per frame
-    CameraFallback=true,       -- Camera CFrame fallback when mousemoverel unavail
-    ReacquireOnAim=true,       -- Reacquire target when RMB pressed
-    ShowTargetDot=false,       -- Show dot on locked target
-    TargetRefreshRate=0.12,    -- Rescan interval (seconds)
-    TriggerHoldOnly=false,     -- Triggerbot only fires while RMB held
+    LockMode="Sticky",
+    TargetPriority="Closest to Aim",
+    SelectionRef="Crosshair",
+    LockKey="Q",
+    LockRadius=140,
+    DynamicHysteresis=24,
+    AimSmooth=false,
+    AimSmoothFactor=7,
+    AimDeadzone=2,
+    AimMaxStep=28,
+    CameraFallback=true,
+    ReacquireOnAim=true,
+    ShowTargetDot=false,
+    TargetRefreshRate=0.12,
+    TriggerHoldOnly=false,
 }
 local TriggerBotSettings = {
     Enabled=false,Targets={NPCs=true,Players=true},TeamCheck=false,VisibleCheck=true,GlassCheck=false,
@@ -628,16 +639,12 @@ function Combat.SetTargets(settings,selected)
     settings.Targets=result
     Combat.target=nil;Combat.sticky=nil;Combat.triggerActor=nil
 end
--- Phones have no mouse and the Drawing circles do not show there, so the rings are ScreenGui frames on touch.
 function Combat.IsTouch()
     return AimUIS.TouchEnabled and not AimUIS.KeyboardEnabled
 end
--- The menu blocks clicks and actions only while it is open and shown. Window:Minimize keeps Open true, so a
--- minimized window counts as closed.
 function Combat.MenuOpen()
     return HawkWindow ~= nil and HawkWindow.Open == true and HawkWindow.Minimized ~= true
 end
--- One overlay ScreenGui for the FOV rings and the ESP health bars. Destroyed on unload.
 function Combat.Gui()
     local gui=Combat.overlayGui
     if gui==nil then
@@ -651,7 +658,6 @@ function Combat.Gui()
     end
     return gui
 end
--- A circle with the Drawing properties the hub sets (Position, Radius, Color, Thickness, Transparency, Filled, Visible).
 function Combat.NewCircle()
     local frame=Instance.new("Frame")
     frame.AnchorPoint=Vector2.new(.5,.5);frame.BorderSizePixel=0;frame.BackgroundTransparency=1;frame.Visible=false
@@ -686,11 +692,8 @@ function Combat.Circle()
     if Drawing and not Combat.IsTouch() then return Drawing.new("Circle") end
     return Combat.NewCircle()
 end
--- Modules the hub needs. The game loads them, but a phone may not list them in getloadedmodules.
 local REQUIRED_MODULES={InputService=true,ActionInterface=true,InventoryService=true,ClientService=true,CharacterController=true,Enum=true}
 local WANTED_MODULES={InputService=true,ActionInterface=true,InventoryService=true,ClientService=true,CharacterController=true,Enum=true,VehicleService=true}
--- Every loaded module, then the game's ModuleScripts for the names above. The loaded list is read once a second.
--- The tree is searched every five seconds, and only while a required module is still missing.
 function Combat.AllModules()
     local now=os.clock()
     if Combat.modulesCache and now<(Combat.modulesAt or 0) then return Combat.modulesCache end
@@ -839,7 +842,6 @@ function Combat.Sync(force)
             local sample=old or {}
             sample.position=a.Position;sample.time=now;sample.velocity=vel
             sample.model=a.Character;sample.root=a.RootPart;Combat.samples[a]=sample
-            -- Keep velocity sampling frequent while limiting body-part discovery.
             local cached=Combat.parts[a]
             if not cached or cached.model~=a.Character or cached.root~=a.RootPart or now>=(cached.refreshAt or 0) then
             local parts,seen={},{}
@@ -862,8 +864,6 @@ function Combat.PartCFrame(actor,part)
     if not Combat.IsAlive(actor) then return part.CFrame end
     local root=actor.RootPart
     if not root or root:IsDescendantOf(workspace) then return part.CFrame end
-    -- Parked WorldModel rigs are in local coordinates: apply the actor rotation,
-    -- not just its translation. Live rigs already contain their rendered pose.
     local pose=typeof(actor.CFrame)=="CFrame" and actor.CFrame.Rotation or CFrame.identity
     local actorFrame=pose+actor.Position
     return actorFrame*root.CFrame:ToObjectSpace(part.CFrame)
@@ -874,7 +874,6 @@ end
 local combatRayParams=RaycastParams.new()
 combatRayParams.FilterType=Enum.RaycastFilterType.Exclude
 combatRayParams.IgnoreWater=false
--- Match the collision group used by this game's projectile raycasts.
 pcall(function() combatRayParams.CollisionGroup="9" end)
 Combat.VIS_TTL=.1
 Combat.RAY_BUDGET=24
@@ -902,8 +901,6 @@ function Combat.Visible(actor,point,camera,glassCheck)
         local hit=workspace:Raycast(origin,point-origin,combatRayParams)
         if not hit then return true end
         if actor.Character and hit.Instance:IsDescendantOf(actor.Character) then return true end
-        -- Render rigs and collision bodies may be separate. Use the same actor
-        -- identity mapping that the game's bullet-impact handler uses.
         if registry and registry[actor.UID]==actor then
             local uid=hit.Instance:GetAttribute("ActorUID")
             if uid==actor.UID then return true end
@@ -912,7 +909,6 @@ function Combat.Visible(actor,point,camera,glassCheck)
                 if ok and resolvedUID==actor.UID then return true end
             end
         end
-        -- Glass pass-through: tiếp tục raycast qua glass parts
         if glassCheck then
             local inst=hit.Instance
             local ok1,t1=pcall(function() return inst:HasTag("Glass") end)
@@ -929,8 +925,6 @@ function Combat.Visible(actor,point,camera,glassCheck)
     end
     return false
 end
--- Cached wrapper for target scans: per-part result lives VIS_TTL seconds, and every real
--- raycast spends one unit of Combat.rayBudget. Returns visible, budgetExhausted.
 function Combat.VisibleCached(actor,part,point,camera,glassCheck)
     local cache=glassCheck and Combat.visCache.glass or Combat.visCache.plain
     local now=os.clock()
@@ -975,7 +969,6 @@ function Combat.PickPart(actor,settings,camera,mouse)
     if valid(actor.RootPart) then return actor.RootPart end
 end
 function Combat.Predict(actor,part,settings,camera)
-    -- Screen selection uses the current position; shot prediction uses muzzle speed.
     return Combat.PartPosition(actor,part)
 end
 function Combat.FindTarget(settings,camera,mouse,sticky)
@@ -986,18 +979,15 @@ function Combat.FindTarget(settings,camera,mouse,sticky)
     local now=os.clock()
     local ignored=isRage and not settings.LockUntilDead and Combat.rageIgnored or nil
     Combat.rayBudget=Combat.RAY_BUDGET
-    -- Cheap part of the check: no raycast here.
     local function prep(a,part)
         if not part or not part.Parent or not a.Character or not part:IsDescendantOf(a.Character) then return nil end
         local point=Combat.PartPosition(a,part)
         local sp,on=camera:WorldToViewportPoint(point)
         if not settings.FullCircle and not on then return nil end
         local d=settings.FullCircle and (point-origin).Magnitude or (Vector2.new(sp.X,sp.Y)-mouse).Magnitude
-        -- The FOV is a screen radius around the reference point, whatever the distance mode.
         if settings.FOVEnabled and (not on or (Vector2.new(sp.X,sp.Y)-mouse).Magnitude>settings.FOV) then return nil end
         return {actor=a,part=part,position=point,distance=d}
     end
-    -- Hitscan fallback parts: the nearest few other bones, never the whole rig.
     local function extras(a,preferred)
         local pool={}
         for _,part in ipairs((Combat.parts[a] or {}).list or {}) do
@@ -1010,7 +1000,6 @@ function Combat.FindTarget(settings,camera,mouse,sticky)
         for i=1,math.min(#pool,Combat.HITSCAN_EXTRA) do out[i]=pool[i].part end
         return out
     end
-    -- Visibility stage. Returns the selected record, and true when the raycast budget ran out.
     local function pickFor(a,preferred,rec)
         local needVis=settings.VisibleCheck or settings.Hitscan
         if rec and not needVis then return rec end
@@ -1068,7 +1057,6 @@ function Combat.FindTarget(settings,camera,mouse,sticky)
             entries[#entries+1]=e
         end
     end
-    -- Best candidates first; visibility is only spent on the ones that could win.
     table.sort(entries,function(x,y) return x.key<y.key end)
     for _,e in ipairs(entries) do
         local sel,exhausted=pickFor(e.actor,e.preferred,e.rec)
@@ -1103,8 +1091,6 @@ function Combat.TriggerTarget(settings,camera,mouse)
     Combat.Sync()
     local ray=camera:ViewportPointToRay(mouse.X,mouse.Y)
     local closest,nearest=nil,settings.MaxDistance
-    -- Test all actor bodies before applying the target filter: an excluded player
-    -- in front of an NPC must block the trigger, rather than shooting through it.
     local origin,direction=ray.Origin,ray.Direction
     local directionLengthSquared=direction:Dot(direction)
     if directionLengthSquared<1e-12 then return nil end
@@ -1112,7 +1098,6 @@ function Combat.TriggerTarget(settings,camera,mouse)
         local cached=Combat.parts[a]
         local root=a.RootPart
         if cached and root and a.Character and a.Character.Parent and Combat.IsAlive(a) and Combat.TriggerNear(a,origin,direction,directionLengthSquared,nearest) then
-            -- Parked rigs share one actor transform; compute it once per actor.
             local actorTransform
             if not root:IsDescendantOf(workspace) then
                 local rotation=typeof(a.CFrame)=="CFrame" and a.CFrame.Rotation or CFrame.identity
@@ -1123,8 +1108,6 @@ function Combat.TriggerTarget(settings,camera,mouse)
                     local cf=p.CFrame
                     if actorTransform then cf=actorTransform*cf end
                     local size=p.Size
-                    -- Reject parts outside the finite ray segment using an enclosing sphere.
-                    -- The exact oriented-box test still decides every possible intersection.
                     local offset=cf.Position-origin
                     local along=math.clamp(offset:Dot(direction)/directionLengthSquared,0,nearest)
                     local separation=offset-direction*along
@@ -1142,7 +1125,7 @@ function Combat.TriggerTarget(settings,camera,mouse)
 end
 function Combat.KeyActive(picker,_state)
     if Library:IsTyping() or picker==nil then return false end
-    return true -- mobile: the feature toggle is the switch, no key needed
+    return true
 end
 function Combat.RageActive()
     return Combat.active and Rage.Enabled and Combat.KeyActive(RageKeyPicker)
@@ -1172,7 +1155,6 @@ function Combat.Fire()
         task.delay(.02,function() if Combat.mouseHeld then Combat.mouseHeld=false;mouse1release() end end)
     end
 end
--- Direct shooting: the weapon's own Discharge runs through the discharge hook, so the aim redirect still applies.
 function Combat.HasAmmo(weapon)
     local mag=weapon._mag
     local count=(type(mag)=="table" and tonumber(mag.Capacity)) or 0
@@ -1180,15 +1162,12 @@ function Combat.HasAmmo(weapon)
     if type(meta)=="table" and meta.Chamber then count=count+1 end
     return count>0
 end
--- Each shot path is tried in order. A path that errors is logged once, then the next path runs.
 Combat.shotWarned={}
 function Combat.WarnShot(message)
     if Combat.shotWarned[message] then return end
     Combat.shotWarned[message]=true
     warn('[Shot] '..message)
 end
--- Runs fn with Combat.shotRange set to range, so the GetInfo wrapper extends the reach of the shots fired
--- inside it. Returns the pcall results, as pcall does.
 function Combat.WithShotRange(range,fn,...)
     local old=Combat.shotRange
     if range then Combat.shotRange=range end
@@ -1196,10 +1175,7 @@ function Combat.WithShotRange(range,fn,...)
     Combat.shotRange=old
     return table.unpack(result,1,result.n)
 end
--- Presses and releases the trigger through the game's own input handler, so its rate gate and ammo path
--- run as they do for a real click. Discharge is the fallback; a mouse click is the last resort.
 function Combat.Discharge(weapon,range)
-    -- The game's cooldown can sit past our RPM pacing. The pacing already holds the rate, so clear it.
     if type(weapon._next)=="number" and weapon._next>os.clock() then weapon._next=0 end
     if type(weapon._discharge)=="function" then
         local ok,err=Combat.WithShotRange(range,weapon._discharge,weapon,true)
@@ -1215,8 +1191,6 @@ function Combat.Discharge(weapon,range)
     if Combat.IsTouch() or not Combat.MenuOpen() then Combat.Fire() end
     return true
 end
--- Triggerbot shot: direct discharge when a firearm is equipped (works without a mouse); a mouse click
--- otherwise, and never while the menu is open.
 function Combat.Shoot()
     local weapon=Combat.Weapon()
     if weapon and weapon._firearm then
@@ -1238,8 +1212,6 @@ function Combat.Ping()
 end
 Combat.rageIgnored=setmetatable({},{__mode="k"})
 Combat.rageSel=nil;Combat.rageNextScan=0;Combat.rageCheckAt=0;Combat.rageLast=0;Combat.rageShots=0
--- Ragebot step, once per frame. Target scan at 10 Hz; bursts paced at the weapon's RPM.
--- After a burst the target goes on a ping-based cooldown and the next target is picked.
 function Combat.RageStep(now)
     local weapon=Combat.Weapon()
     if not weapon or not weapon._firearm or weapon._reloading then Combat.rageSel=nil;return end
@@ -1286,20 +1258,17 @@ function Combat.RageStep(now)
         end
     end
 end
--- One centre for every screen-space check: the screen centre ("Crosshair") or the cursor ("Mouse Cursor").
 function Combat.FovCenter(camera)
     if Silent.SelectionRef=="Mouse Cursor" then return aim_getMouseLocation() end
     local cam=camera or workspace.CurrentCamera
     if cam then return cam.ViewportSize*.5 end
     return aim_getMouseLocation()
 end
--- Silent FOV radius in pixels, kept inside the viewport height.
 function Combat.FovRadius()
     local cam=workspace.CurrentCamera
     local limit=cam and cam.ViewportSize.Y or 1080
     return math.clamp(tonumber(Silent.FOV) or 120,2,limit)
 end
--- True when a world point projects inside the silent FOV circle, around the same centre the scan uses.
 function Combat.InFOV(point,radius)
     local cam=workspace.CurrentCamera
     if not cam or typeof(point)~="Vector3" then return false end
@@ -1327,9 +1296,7 @@ function Combat.Frame(dt)
     end
     if not blocked and Silent.Enabled and Combat.silentActive then
         local lockMode = Silent.LockMode or "Sticky"
-        -- Mouse or Crosshair reference point for distance calc
         local refPoint = Combat.FovCenter(AimCamera)
-        -- Target refresh rate throttle
         Combat.nextTargetScan = Combat.nextTargetScan or 0
         local now = os.clock()
         if now >= Combat.nextTargetScan then
@@ -1338,14 +1305,12 @@ function Combat.Frame(dt)
                 Combat.target = Combat.FindTarget(Silent, AimCamera, refPoint, Combat.sticky)
                 Combat.sticky = Combat.target and Combat.target.actor
             elseif lockMode == "Dynamic" then
-                -- Stay on current sticky unless a clearly better target appears
                 local best = Combat.FindTarget(Silent, AimCamera, refPoint, nil)
                 if best then
                     if not Combat.sticky or not Combat.IsAlive(Combat.sticky) then
                         Combat.sticky = best.actor
                         Combat.target = best
                     else
-                        -- Hysteresis: only switch if new target is significantly closer to aim
                         local curCandidate = Combat.FindTarget(Silent, AimCamera, refPoint, Combat.sticky)
                         local curDist = curCandidate and curCandidate.distance or math.huge
                         local hysteresis = tonumber(Silent.DynamicHysteresis) or 24
@@ -1361,7 +1326,6 @@ function Combat.Frame(dt)
                     if not Combat.IsAlive(Combat.sticky) then Combat.sticky = nil end
                 end
             elseif lockMode == "Manual" then
-                -- Target is set by manual key; just validate sticky is still alive
                 if Combat.sticky and Combat.IsAlive(Combat.sticky) then
                     Combat.target = Combat.FindTarget(Silent, AimCamera, refPoint, Combat.sticky)
                 else
@@ -1373,14 +1337,12 @@ function Combat.Frame(dt)
                 end
             end
         else
-            -- Between refresh cycles, validate current target
             if Combat.sticky and not Combat.IsAlive(Combat.sticky) then
                 Combat.sticky = nil
                 Combat.target = nil
                 Combat.manualLocked = false
             end
         end
-        -- Smooth aim step toward locked target
         if Combat.target and Silent.AimSmooth then
             local actor = Combat.target.actor
             if Combat.IsAlive(actor) then
@@ -1397,7 +1359,6 @@ function Combat.Frame(dt)
         if Silent.LockMode ~= "Manual" then
             Combat.target=nil;Combat.sticky=nil
         else
-            -- Manual: keep sticky locked even when silentActive key not held
             if Combat.sticky and Combat.IsAlive(Combat.sticky) then
                 Combat.target = Combat.FindTarget(Silent, AimCamera, Combat.FovCenter(AimCamera), Combat.sticky)
             else
@@ -1405,8 +1366,7 @@ function Combat.Frame(dt)
             end
         end
     end
-    -- Triggerbot HoldOnly gate
-    local rmb = true -- mobile: no RMB, so Trigger HoldOnly counts as held
+    local rmb = true
     local triggerGated = not Silent.TriggerHoldOnly or rmb
     if not Library:IsTyping() and TriggerBotSettings.Enabled and triggerActive and triggerGated then
         local actor=Combat.TriggerTarget(TriggerBotSettings,AimCamera,Combat.FovCenter(AimCamera))
@@ -1425,8 +1385,6 @@ function Combat.Destroy()
 end
 getgenv().LinoriaCombat=Combat
 
--- ── Smooth Aim Engine (Zeth feature) ────────────────────────────────────────
--- Tracks a lerped world position and applies incremental mouse movement.
 Combat.smoothTarget = Vector3.zero
 Combat.smoothInitialized = false
 function Combat.SmoothStep(worldPos, camera, dt)
@@ -1458,7 +1416,6 @@ function Combat.SmoothStep(worldPos, camera, dt)
     end
 end
 
--- ── Target Dot Drawing ────────────────────────────────────────────────────
 local TargetDot
 if Drawing then
     TargetDot = Drawing.new("Circle")
@@ -1490,7 +1447,6 @@ table.insert(Combat.connections, AimRunService.RenderStepped:Connect(function()
     TargetDot.Visible = false
 end))
 
--- ── Manual Lock State ─────────────────────────────────────────────────────
 Combat.manualLocked = false
 local manualKeyNames = { Q="q", E="e", T="t", MouseButton3="MouseButton3" }
 table.insert(Combat.connections, AimUIS.InputBegan:Connect(function(input, gp)
@@ -1517,14 +1473,11 @@ table.insert(Combat.connections, AimUIS.InputBegan:Connect(function(input, gp)
     end
 end))
 
--- Scope redirection to this game's local firearm discharge. The unchanged
--- discharge code uses the returned muzzle frame for both simulation and replication.
 function Combat.RedirectMuzzle(cf,target)
     if typeof(cf)~="CFrame" or not target or typeof(target.position)~="Vector3" then return cf end
     if (target.position-cf.Position).Magnitude<.001 then return cf end
     return CFrame.lookAt(cf.Position,target.position)
 end
--- Match BulletClassMultithread: constant muzzle speed and gravity 32.2.
 function Combat.Intercept(origin,point,velocity,speed,compensateDrop)
     if type(speed)~="number" or speed<=0 then return point,0 end
     local relative=point-origin
@@ -1563,8 +1516,6 @@ function Combat.ShotFrame(weapon,cf,target,settings)
     local point=Combat.PartPosition(target.actor,target.part)
     local aim=Combat.Intercept(cf.Position,point,velocity,speed,settings.BulletDropCompensation)
     local frame=Combat.RedirectMuzzle(cf,{position=aim})
-    -- Discharge adds the sight's zeroing angle after GetMuzzleCFrame.
-    -- Remove it here so it does not add a second correction to the trajectory.
     local actor=weapon._actor
     local zero=actor and actor.ADS and actor.ViewModel and actor.ViewModel.Zero
     if type(zero)=="table" then zero=zero[4] end
@@ -1601,8 +1552,6 @@ function Combat.Install()
         local selected
         local rageActive=Combat.RageActive()
         local settings=rageActive and Rage or Silent
-        -- An actual firearm discharge is already a game-accepted shot. UI menu
-        -- visibility must not cancel its aim correction; typing still blocks it.
         if Combat.active and settings.Enabled and (rageActive or Combat.silentActive) and weapon._actor==me
             and not Library:IsTyping()
             and math.random(1,100)<=(settings.HitChance or 100) then
@@ -1623,8 +1572,6 @@ function Combat.Install()
         end
         return table.unpack(result,1,result.n)
     end
-    -- The game ends a bullet at its caliber range. While a hub shot fires, Combat.shotRange raises the range
-    -- GetInfo returns, so a target inside the distance slider stays reachable.
     local bullets=Combat.bulletService
     if bullets and type(bullets.GetInfo)=="function" and not Combat.origGetInfo then
         Combat.origGetInfo=bullets.GetInfo
@@ -1650,9 +1597,6 @@ end
 
 
 
--- The gradient ring is one circle frame with an outline, so it stays round at any radius and keeps one thickness.
--- Its colour runs across the outline through a UIGradient on the stroke, which spins with the phase. The fill is a
--- circle with its own gradient. PC and touch both use this, so the ring is the same on both.
 local function makeGradientRing()
     local gui=Instance.new("ScreenGui")
     gui.Name="LinoriaFOVGradient";gui.IgnoreGuiInset=true;gui.ResetOnSpawn=false
@@ -1746,7 +1690,6 @@ table.insert(Combat.connections, AimRunService.RenderStepped:Connect(function(dt
     end
 end))
 
--- Ragebot FOV: a screen circle around the reference point the scan uses, radius in pixels like Silent.
 local RageFOVCircle=Combat.Circle()
 table.insert(Combat.drawings,RageFOVCircle)
 RageFOVCircle.Thickness=1;RageFOVCircle.NumSides=64;RageFOVCircle.Filled=false;RageFOVCircle.Transparency=1
@@ -1760,7 +1703,6 @@ table.insert(Combat.connections, AimRunService.RenderStepped:Connect(function()
         RageFOVCircle.Radius=tonumber(Rage.FOV) or 250
     end
 end))
--- Triggerbot prefilter: an actor whose centre is more than 9 studs off the ray cannot have a part on it.
 function Combat.TriggerNear(a,origin,direction,lenSq,nearest)
     local offset=a.Position-origin
     local along=math.clamp(offset:Dot(direction)/lenSq,0,nearest)
@@ -1768,7 +1710,6 @@ function Combat.TriggerNear(a,origin,direction,lenSq,nearest)
     return sep:Dot(sep)<=81
 end
 
--- Bind controls to the existing BRM5 combat state.
 local function addToggle(group, id, text, settings, field)
     local control = group:AddToggle(id, { Text = text, Default = settings[field] })
     control:OnChanged(function()
@@ -1917,7 +1858,6 @@ addSlider(RageChecks, 'rage_distance', 'Max Distance', Rage, 'MaxDistance', 1, 5
 
 
 do
--- Adapt the Tokaihub visual controls to Linoria without changing the renderer.
 local visualPages = {}
 local function visualPage(name)
     local page = { Name = name, Groups = {}, Tab = Tabs.Visuals:AddSubTab(name) }
@@ -2079,16 +2019,9 @@ table.insert(Combat.connections,AimRunService.RenderStepped:Connect(function(dt)
     CrosshairDotOutline.Position=center;CrosshairDotOutline.Radius=CrosshairDot.Radius+1
     CrosshairDotOutline.Color=Crosshair.OutlineColor
 end))
--- ── ESP: HawkTokaiLib draws all of it: boxes, health bars, damage numbers, tracers, arrows, skeletons and chams.
--- The hub only picks the targets and writes each kind's page onto their objects. An NPC or a zombie gives its own health
--- through ESP.Adapter.Health, because its humanoid keeps full health.
--- Each kind has its own page with the whole feature set: name, distance, health, box, skeleton, chams, tracer, arrow and
--- the visibility switches. Every scan reads the pages and writes the values onto each object, and a change on a page asks
--- for a scan at once. The overlay and the night vision stay on the Settings page.
 do
     local esp = Library.ESP
     local G = esp.GlobalConfig
-    -- The lib's switches. The ones a kind's page owns are given to the lib per object while it draws (see GATED below).
     G.Billboards = true
     G.Distance = true
     G.Meters = true
@@ -2115,7 +2048,6 @@ do
     G.RadarRange = 150
     G.RadarSize = 110
     G.Rainbow = false
-    -- The hub makes the player objects itself, so the lib's automatic players stay off.
     esp.Players.Enabled = false
     esp.Players.HideTeammates = false
 
@@ -2126,14 +2058,12 @@ do
     local espObjectOf, espNameOf = {}, {}
     local espVehicleService, espVehicleAt = nil, 0
     local cfgOf = {}
-    -- The 3D preview of each ESP page: the lib's viewport with an ESP object attached, styled from its page on each scan.
     local previews = {}
 
     local function forceScan()
         espForce = true
     end
 
-    -- The value of a control by its flag. Nil while the control does not exist.
     local function read(flag)
         local element = Flags[flag]
         if element == nil then return nil end
@@ -2142,22 +2072,34 @@ do
         return element.Value
     end
 
-    -- Players, NPCs, zombies and vehicles. A vehicle has no health to show and no bones. The dead of the first three are on
-    -- each page's Show dead switch, in the page's dead colour. Only the first three have a 3D preview.
+    local ZOMBIE_KEYS = { 'zombie_crippled', 'zombie_slow', 'zombie_normal', 'zombie_sprinter' }
+    local ZOMBIE_SET = { zombie = true, zombie_crippled = true, zombie_slow = true, zombie_normal = true, zombie_sprinter = true }
+    local ZOMBIE_LABEL = { zombie_crippled = 'Crippled', zombie_slow = 'Slow', zombie_normal = 'Normal', zombie_sprinter = 'Sprinter' }
+    local abilityOf = setmetatable({}, { __mode = 'k' })
+    local function zombieKeyOf(actor)
+        local health = actor.Health
+        local ability = type(health) == 'table' and health.Ability or nil
+        if type(ability) == 'number' and ZOMBIE_KEYS[ability] ~= nil then
+            abilityOf[actor] = ability
+        end
+        return ZOMBIE_KEYS[abilityOf[actor] or 3]
+    end
+
     local kinds = {
         { key = 'player', title = 'Players', color = Color3.fromRGB(255, 255, 255), on = true, dead = true, preview = true, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
         { key = 'npc', title = 'NPCs', color = Color3.fromRGB(255, 170, 60), on = true, dead = true, preview = true, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
-        { key = 'zombie', title = 'Zombies', color = Color3.fromRGB(120, 255, 120), on = false, dead = true, preview = true, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
+        { key = 'zombie', title = 'Zombies', color = Color3.fromRGB(120, 255, 120), on = false, dead = true, preview = true, members = true, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
+        { key = 'zombie_crippled', group = 'zombie', label = 'Crippled', title = 'Zombie: Crippled', color = Color3.fromRGB(255, 90, 90), on = false, dead = true, preview = false, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
+        { key = 'zombie_slow', group = 'zombie', label = 'Slow', title = 'Zombie: Slow', color = Color3.fromRGB(255, 220, 60), on = false, dead = true, preview = false, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
+        { key = 'zombie_normal', group = 'zombie', label = 'Normal', title = 'Zombie: Normal', color = Color3.fromRGB(120, 255, 120), on = false, dead = true, preview = false, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
+        { key = 'zombie_sprinter', group = 'zombie', label = 'Sprinter', title = 'Zombie: Sprinter', color = Color3.fromRGB(190, 110, 255), on = false, dead = true, preview = false, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
         { key = 'vehicle', title = 'Vehicles', color = Color3.fromRGB(90, 170, 255), on = false, dead = false, preview = false, box = true, health = false, skeleton = false, tracer = false, arrow = false, chams = false },
     }
 
-    -- One page per kind. Left: the switch and colour, the text, the tracer and arrow. Right: the box and health, the skeleton
-    -- with the head dot and the chams, and the visibility switches.
     local function buildPage(spec)
         local flag = 'esp_' .. spec.key
         local sub = tab:CreateSubTab({ Name = spec.title })
 
-        -- The 3D preview of the players, NPCs and zombies: the lib's viewport with this page's ESP drawn over a model.
         if spec.preview then
             local shot = sub:CreateGroupbox({ Name = 'Preview', Side = 'Right' })
             local view = shot:CreateViewport({ Name = spec.title, Desc = 'The ESP of this page, on the nearest one in the game', Model = 'Avatar', Height = 200, SpinSpeed = 20 })
@@ -2170,14 +2112,22 @@ do
         end
 
         local main = sub:CreateGroupbox({ Name = spec.title, Side = 'Left' })
-        main:CreateToggle({ Name = 'Enabled', CurrentValue = spec.on, Flag = flag .. '_on', Callback = forceScan })
-        main:CreateColorPicker({ Name = 'Colour', Color = spec.color, Flag = flag .. '_color', Callback = forceScan })
+        if spec.members then
+            for _, member in ipairs(kinds) do
+                if member.group == spec.key then
+                    main:CreateToggle({ Name = member.label, CurrentValue = member.on, Flag = 'esp_' .. member.key .. '_on', Callback = forceScan })
+                    main:CreateColorPicker({ Name = member.label .. ' colour', Color = member.color, Flag = 'esp_' .. member.key .. '_color', Callback = forceScan })
+                end
+            end
+        else
+            main:CreateToggle({ Name = 'Enabled', CurrentValue = spec.on, Flag = flag .. '_on', Callback = forceScan })
+            main:CreateColorPicker({ Name = 'Colour', Color = spec.color, Flag = flag .. '_color', Callback = forceScan })
+        end
         main:CreateSlider({ Name = 'Max distance', Range = { 100, 5000 }, Increment = 50, CurrentValue = 5000, Suffix = ' studs', Flag = flag .. '_dist', Callback = forceScan })
         if spec.key == 'player' then
             main:CreateToggle({ Name = 'Hide teammates', CurrentValue = false, Flag = 'esp_player_hideteam', Callback = forceScan })
             main:CreateColorPicker({ Name = 'Ally colour', Color = esp.Players.AllyColor, Flag = 'esp_player_ally', Callback = forceScan })
         end
-        -- Show dead: the dead of this kind stay on, in the dead colour. The same switch and colour on the players, NPCs and zombies.
         if spec.dead then
             local dead = main:CreateToggle({ Name = 'Show dead', CurrentValue = false, Flag = flag .. '_dead', Callback = forceScan })
             local deadOpts = main:DependencyBox({ Depends = dead, Value = true })
@@ -2189,7 +2139,6 @@ do
         text:CreateToggle({ Name = 'Distance', CurrentValue = true, Flag = flag .. '_distext', Callback = forceScan })
         text:CreateToggle({ Name = 'Distance in metres', CurrentValue = true, Flag = flag .. '_metres', Callback = forceScan })
         text:CreateToggle({ Name = 'Speed', CurrentValue = false, Flag = flag .. '_speed', Callback = forceScan })
-        -- Held item is the Players page's own switch: NPCs, zombies and vehicles carry nothing worth naming.
         if spec.key == 'player' then
             text:CreateToggle({ Name = 'Held item', CurrentValue = false, Flag = flag .. '_tool', Callback = forceScan })
         end
@@ -2219,7 +2168,6 @@ do
         local look = sub:CreateGroupbox({ Name = 'Box and health', Side = 'Right' })
         local box = look:CreateToggle({ Name = 'Box', CurrentValue = spec.box, Flag = flag .. '_box', Callback = forceScan })
         local boxOpts = look:DependencyBox({ Depends = box, Value = true })
-        -- One Box switch. The type picks the 2D or the 3D box; the style, thickness and transparency serve both.
         local boxType = boxOpts:CreateDropdown({ Name = 'Type', Options = { '2D', '3D' }, CurrentOption = '2D', Flag = flag .. '_boxtype', Callback = forceScan })
         boxOpts:CreateDropdown({ Name = 'Style', Options = { 'Full', 'Corner' }, CurrentOption = 'Full', Flag = flag .. '_boxstyle', Callback = forceScan })
         boxOpts:CreateSlider({ Name = 'Thickness', Range = { 1, 4 }, Increment = 1, CurrentValue = 1, Flag = flag .. '_boxthick', Callback = forceScan })
@@ -2248,7 +2196,6 @@ do
         chamsOpts:CreateToggle({ Name = 'Outline', CurrentValue = true, Flag = flag .. '_choutline', Callback = forceScan })
         chamsOpts:CreateToggle({ Name = 'Through walls', CurrentValue = true, Flag = flag .. '_chwall', Callback = forceScan })
 
-        -- Wall check, only-visible and distance fade: the lib's own switches, given to this kind's objects only.
         local vis = sub:CreateGroupbox({ Name = 'Visibility', Side = 'Right' })
         vis:CreateToggle({ Name = 'Wall check', CurrentValue = false, Flag = flag .. '_wall', Callback = forceScan })
         vis:CreateToggle({ Name = 'Only visible', CurrentValue = false, Flag = flag .. '_visonly', Callback = forceScan })
@@ -2261,11 +2208,12 @@ do
     end
 
     for _, spec in ipairs(kinds) do
-        local okPage, errPage = pcall(buildPage, spec)
-        if not okPage then warn('[ESP page ' .. spec.title .. '] ' .. tostring(errPage)) end
+        if spec.group == nil then
+            local okPage, errPage = pcall(buildPage, spec)
+            if not okPage then warn('[ESP page ' .. spec.title .. '] ' .. tostring(errPage)) end
+        end
     end
 
-    -- Shows a health value on the status line: a number as it is, a zombie's limbs as four flags (1 standing, 0 lost).
     local function healthText(value)
         if type(value) == 'table' then
             local flags = {}
@@ -2287,7 +2235,6 @@ do
             local count = 0
             for _ in pairs(espObjectOf) do count = count + 1 end
             local lastError = mv.healError or mv.bunnyError or mv.sprintInputError or mv.fallError or 'none'
-            -- the game's health for up to three actors, read from their Actor (applyStyle sets object.Actor)
             local samples = {}
             for _, object in pairs(espObjectOf) do
                 if object.Actor and #samples < 3 then
@@ -2295,7 +2242,6 @@ do
                 end
             end
             print('[ESP actors] ' .. (#samples > 0 and table.concat(samples, ', ') or 'none'))
-            -- why the movement features wait: the menu gate, and the movement module's own input gate
             local blocked = 'n/a'
             if type(mv.InputBlocked) == 'function' then
                 local okBlock, value = pcall(mv.InputBlocked)
@@ -2326,16 +2272,15 @@ do
         return espVehicleService
     end
 
-    -- The settings of one kind, read from its page.
     local function readKind(spec)
-        local f = 'esp_' .. spec.key
+        local f = 'esp_' .. (spec.group or spec.key)
+        local own = 'esp_' .. spec.key
         return {
-            on = read(f .. '_on') == true,
-            color = read(f .. '_color') or spec.color,
+            on = read(own .. '_on') == true,
+            color = read(own .. '_color') or spec.color,
             showDead = spec.dead == true and read(f .. '_dead') == true,
             deadColor = read(f .. '_deadcolor') or Color3.fromRGB(120, 120, 120),
             maxDist = tonumber(read(f .. '_dist')) or 5000,
-            -- The text
             name = read(f .. '_name') ~= false,
             distText = read(f .. '_distext') ~= false,
             metres = read(f .. '_metres') ~= false,
@@ -2344,7 +2289,6 @@ do
             dynText = read(f .. '_dyn') ~= false,
             textSize = tonumber(read(f .. '_textsize')) or 16,
             hpText = spec.health and read(f .. '_hptext') == true,
-            -- The box and the health
             box = read(f .. '_box') == true,
             boxType = read(f .. '_boxtype') or '2D',
             boxStyle = read(f .. '_boxstyle') or 'Full',
@@ -2355,7 +2299,6 @@ do
             hpSide = read(f .. '_hpside') or 'Left',
             hpGrad = read(f .. '_hpgrad') ~= false,
             dmg = spec.health and read(f .. '_dmg') ~= false,
-            -- The skeleton and the chams
             skel = spec.skeleton and read(f .. '_skel') == true,
             skThick = tonumber(read(f .. '_skthick')) or 1,
             skTrans = tonumber(read(f .. '_sktrans')) or 0,
@@ -2364,7 +2307,6 @@ do
             chFill = tonumber(read(f .. '_chfill')) or 0.65,
             chOutline = read(f .. '_choutline') ~= false,
             chWall = read(f .. '_chwall') ~= false,
-            -- The tracer and the arrow
             tracer = read(f .. '_tracer') == true,
             tFrom = read(f .. '_tfrom') or 'Bottom',
             tTo = read(f .. '_tto') or 'Feet',
@@ -2378,7 +2320,6 @@ do
             aOutline = read(f .. '_aoutline') ~= false,
             aFade = read(f .. '_afade') == true,
             aPulse = read(f .. '_apulse') == true,
-            -- The visibility
             wall = read(f .. '_wall') == true,
             visOnly = read(f .. '_visonly') == true,
             visColor = read(f .. '_viscolor') or Color3.fromRGB(90, 255, 120),
@@ -2389,11 +2330,8 @@ do
         }
     end
 
-    -- Everything that should have an ESP object right now: model -> { name, kind, alive, ally?, actor? }. The dead of the
-    -- players, NPCs and zombies are in it only while their page's Show dead is on.
     local function espWanted()
         local wanted = {}
-        -- No page on: nothing would be drawn, so the game's actors are not scanned at all.
         local anyOn = false
         for _, spec in ipairs(kinds) do
             if cfgOf[spec.key] and cfgOf[spec.key].on then anyOn = true end
@@ -2415,8 +2353,10 @@ do
                         wanted[model] = { name = name, kind = 'player', alive = alive, ally = ally, actor = actor }
                     end
                 elseif kind == 'Zombies' then
-                    if cfgOf.zombie.on and (alive or cfgOf.zombie.showDead) then
-                        wanted[model] = { name = (model.Name:gsub('^AI_', ''):gsub('_+', ' ')), kind = 'zombie', alive = alive, actor = actor }
+                    local key = zombieKeyOf(actor)
+                    if cfgOf[key].on and (alive or cfgOf[key].showDead) then
+                        local base = (model.Name:gsub('^AI_', ''):gsub('_+', ' '))
+                        wanted[model] = { name = base .. ' ' .. ZOMBIE_LABEL[key], kind = key, alive = alive, actor = actor }
                     end
                 elseif cfgOf.npc.on and (alive or cfgOf.npc.showDead) then
                     wanted[model] = { name = tostring(actor.DisplayName or model.Name), kind = 'npc', alive = alive, actor = actor }
@@ -2427,7 +2367,7 @@ do
             local service = espVehicles()
             for _, vehicle in pairs(service and service.Vehicles or {}) do
                 local model = vehicle.Model
-                if typeof(model) == 'Instance' and model.Parent then
+                if typeof(model) == 'Instance' and model:IsDescendantOf(workspace) then
                     wanted[model] = { name = tostring(vehicle._vehicleName or 'Vehicle'), kind = 'vehicle' }
                 end
             end
@@ -2435,16 +2375,12 @@ do
         return wanted
     end
 
-    -- A dead one takes its kind's dead colour, a teammate the ally colour, and every other one its page colour.
     local function colourFor(want, cfg)
         if want.alive == false then return cfg.deadColor end
         if want.kind == 'player' and want.ally then return read('esp_player_ally') or esp.Players.AllyColor end
         return cfg.color
     end
 
-    -- The health the game keeps on an actor. An NPC or a player keeps a number, sent by the game, out of 100.
-    -- A zombie keeps no number: its Health is a table of Ability and the four limb flags, and each limb still
-    -- standing is a quarter of the bar. Without a usable value the lib falls back to the humanoid.
     local LIMBS = { 'LeftArm', 'RightArm', 'LeftLeg', 'RightLeg' }
     local function actorHealth(actor)
         local health = actor.Health
@@ -2466,8 +2402,6 @@ do
         return nil
     end
 
-    -- The lib reads ESP.Adapter.Health every frame for the health bar and the damage numbers. An object with an actor answers
-    -- from it (applyStyle sets object.Actor for players, NPCs and zombies); without one the lib reads the humanoid.
     esp.Adapter = esp.Adapter or {}
     esp.Adapter.Health = function(model, object)
         local actor = object and object.Actor
@@ -2477,14 +2411,10 @@ do
         return nil
     end
 
-    -- The lib switches the hub gives each object while the lib draws it. Each object sets its own kind's values for the
-    -- length of its own frame, and the lib's values come back after the frame, so the other kinds and the overlay keep theirs.
     local GATED = { 'Billboards', 'Distance', 'Meters', 'DynamicText', 'Speed', 'ShowTool', 'HealthText', 'DamageText', 'HeadDots',
         'VisibleCheck', 'VisibleOnly', 'VisibleEvery', 'VisibleColor', 'HiddenColor', 'Fade', 'FadeStart' }
     local gatedSaved = {}
 
-    -- The bones of the three naming schemes. The game's characters are R6 humanoids with R15 part names, so the rig type
-    -- cannot say which names are there: each scheme is counted by the parts the model really has, and the most counted wins.
     local BONES = {
         {
             { 'Head', 'UpperTorso' }, { 'UpperTorso', 'LowerTorso' },
@@ -2501,7 +2431,6 @@ do
         },
     }
 
-    -- The bone pairs of a model: the naming scheme with the most of its bones present, or nil when no scheme's names are there.
     local function bonesOf(object, model)
         if object._boneModel == model and object._bones then
             return object._bones
@@ -2524,7 +2453,6 @@ do
         return best
     end
 
-    -- A rig no scheme names: the Motor6D joints of the model, each joining its two parts. Cached per model.
     local function jointsOf(object, model)
         if object._jointModel ~= model then
             local joints = {}
@@ -2539,7 +2467,6 @@ do
         return object._joints
     end
 
-    -- The screen point of a world point in a scene, or nil when the point is behind the camera. Same maths as the lib's projection.
     local function screenPoint(scene, point)
         local camera = scene.Camera()
         if camera == nil then return nil end
@@ -2555,8 +2482,6 @@ do
         return Vector2.new((x * 0.5 + 0.5) * size.X, (0.5 - y * 0.5) * size.Y)
     end
 
-    -- The lib's tint for a skeleton line, as far as the hub reaches it: the rainbow colour when Rainbow is on, then the
-    -- visibility colour when this kind's VisibleCheck is on. Team and friend colours are not applied to skeleton lines.
     local function tintOf(object, color)
         local gc = esp.GlobalConfig
         if gc.Rainbow == true and esp.RainbowColor then
@@ -2571,9 +2496,102 @@ do
         return color
     end
 
-    -- Replaces the lib's skeleton update with one that takes its bones from the parts the model really has. The lib takes its
-    -- bones from the rig type, and these characters are R6 with R15 part names, so it drew nothing. The lines still go
-    -- through the lib's own pool, so the lib's hide and show keep working.
+    local function bonePos(actor, part)
+        local root = type(actor) == 'table' and actor.RootPart or nil
+        if typeof(root) ~= 'Instance' or root:IsDescendantOf(workspace) or typeof(actor.Position) ~= 'Vector3' then
+            return part.Position
+        end
+        local pose = typeof(actor.CFrame) == 'CFrame' and actor.CFrame.Rotation or CFrame.identity
+        return ((pose + actor.Position) * root.CFrame:ToObjectSpace(part.CFrame)).Position
+    end
+
+    local parkedScenes = setmetatable({}, { __mode = 'k' })
+    local anchorOf = {}
+    local anchorFolder = nil
+
+    local function parkedSceneFor(model)
+        local world = model:FindFirstAncestorWhichIsA('WorldModel') or model.Parent
+        if world == nil or esp.GameScene == nil then
+            return nil
+        end
+        if parkedScenes[world] == nil then
+            local scene = {}
+            for key, value in pairs(esp.GameScene) do
+                scene[key] = value
+            end
+            scene.World = world
+            parkedScenes[world] = scene
+            table.insert(esp.Scenes, scene)
+        end
+        return parkedScenes[world]
+    end
+
+    local function anchorFor(model)
+        local anchor = anchorOf[model]
+        if anchor ~= nil and anchor.part.Parent ~= nil then
+            return anchor
+        end
+        if anchorFolder == nil or anchorFolder.Parent == nil then
+            anchorFolder = Instance.new('Folder')
+            anchorFolder.Name = 'HawkESPAnchors'
+            anchorFolder.Parent = workspace
+        end
+        local part = Instance.new('Part')
+        part.Name = 'HawkESPAnchor'
+        part.Anchored = true
+        part.CanCollide = false
+        part.CanQuery = false
+        part.CanTouch = false
+        part.CastShadow = false
+        part.Transparency = 1
+        part.Size = Vector3.new(0.2, 0.2, 0.2)
+        part.Parent = anchorFolder
+        anchor = { part = part, actor = nil, offset = nil, size = nil }
+        anchorOf[model] = anchor
+        return anchor
+    end
+
+    local function refreshAnchor(anchor, model, actor)
+        anchor.actor = actor
+        local root = actor.RootPart
+        if typeof(root) ~= 'Instance' or not root:IsA('BasePart') then
+            return
+        end
+        local ok, boxCF, boxSize = pcall(function() return model:GetBoundingBox() end)
+        if ok and typeof(boxCF) == 'CFrame' and typeof(boxSize) == 'Vector3' then
+            anchor.offset = root.CFrame:ToObjectSpace(boxCF)
+            anchor.size = boxSize
+        end
+    end
+
+    local function syncAnchor(anchor)
+        local actor = anchor.actor
+        if anchor.offset == nil or actor == nil or typeof(actor.Position) ~= 'Vector3' then
+            return
+        end
+        local pose = typeof(actor.CFrame) == 'CFrame' and actor.CFrame.Rotation or CFrame.identity
+        anchor.part.CFrame = (pose + actor.Position) * anchor.offset
+    end
+
+    local function dropAnchor(model)
+        local anchor = anchorOf[model]
+        if anchor ~= nil then
+            anchorOf[model] = nil
+            if anchor.part.Parent ~= nil then
+                anchor.part:Destroy()
+            end
+        end
+    end
+
+    esp.Adapter = esp.Adapter or {}
+    esp.Adapter.Bounds = function(model)
+        local anchor = anchorOf[model]
+        if anchor ~= nil and anchor.offset ~= nil and anchor.part.Parent ~= nil then
+            return anchor.part.CFrame, anchor.size
+        end
+        return nil
+    end
+
     local function hookSkeleton(object)
         local component = object.Components.Skeleton
         local pool = component.Pools and component.Pools[1]
@@ -2585,6 +2603,7 @@ do
             local screen = object._LastScreenPos
             local scene = object.Scene
             local model = settings.Model
+            local actor = object.Actor
             local shown = component.Visible and screen ~= nil and screen[2] == true and esp.GlobalConfig.Skeleton == true
                 and settings.Skeleton.Enabled == true and scene ~= nil and model ~= nil
             pool.Begin()
@@ -2597,7 +2616,7 @@ do
                     for _, pair in ipairs(bones) do
                         local a, b = model:FindFirstChild(pair[1]), model:FindFirstChild(pair[2])
                         if a and b then
-                            local pa, pb = screenPoint(scene, a.Position), screenPoint(scene, b.Position)
+                            local pa, pb = screenPoint(scene, bonePos(actor, a)), screenPoint(scene, bonePos(actor, b))
                             if pa and pb then
                                 pool.Line(pa, pb, color, thickness, transparency)
                             end
@@ -2607,7 +2626,7 @@ do
                     for _, joint in ipairs(jointsOf(object, model)) do
                         local a, b = joint[1], joint[2]
                         if a.Parent and b.Parent then
-                            local pa, pb = screenPoint(scene, a.Position), screenPoint(scene, b.Position)
+                            local pa, pb = screenPoint(scene, bonePos(actor, a)), screenPoint(scene, bonePos(actor, b))
                             if pa and pb then
                                 pool.Line(pa, pb, color, thickness, transparency)
                             end
@@ -2619,14 +2638,132 @@ do
         end
     end
 
-    -- Wraps the object's Render once: the kind's switches go to the lib for this frame, the skeleton is replaced once the
-    -- lib has built its components, and the name switch hides the name label the lib draws with the billboard.
+    local WALL_HEAD = { 'Head' }
+    local WALL_CHEST = { 'UpperTorso', 'Torso' }
+    local WALL_HOPS = 8
+
+    local function partNamed(model, names)
+        for _, name in ipairs(names) do
+            local part = model:FindFirstChild(name)
+            if typeof(part) == 'Instance' and part:IsA('BasePart') then
+                return part
+            end
+        end
+        return nil
+    end
+
+    local function passable(part)
+        local node = part.Parent
+        while node ~= nil and node ~= workspace do
+            if node:IsA('Model') and node:FindFirstChildOfClass('Humanoid') then
+                return node
+            end
+            node = node.Parent
+        end
+        if part.Transparency >= 0.5 or part.CanCollide == false then
+            return part
+        end
+        return nil
+    end
+
+    local function rayReaches(origin, point, excluded)
+        local from = origin
+        for _ = 1, WALL_HOPS do
+            local delta = point - from
+            if delta.Magnitude < 0.05 then
+                return true
+            end
+            local params = RaycastParams.new()
+            params.FilterType = Enum.RaycastFilterType.Exclude
+            params.FilterDescendantsInstances = excluded
+            params.IgnoreWater = true
+            local hit = workspace:Raycast(from, delta, params)
+            if hit == nil then
+                return true
+            end
+            local skip = passable(hit.Instance)
+            if skip == nil then
+                return false
+            end
+            table.insert(excluded, skip)
+            from = hit.Position + delta.Unit * 0.05
+        end
+        return false
+    end
+
+    local function wallVisible(object)
+        local settings = object.CurrentSettings
+        local model = settings and settings.Model
+        local scene = object.Scene
+        local camera = scene and scene.Camera() or nil
+        if camera == nil or typeof(model) ~= 'Instance' then
+            return true
+        end
+        if object._anchor == nil and not model:IsDescendantOf(workspace) then
+            return true
+        end
+        local actor = object.Actor
+        local points = {}
+        local head = partNamed(model, WALL_HEAD)
+        if head then
+            points[#points + 1] = bonePos(actor, head)
+        end
+        local chest = partNamed(model, WALL_CHEST)
+        if chest then
+            points[#points + 1] = bonePos(actor, chest)
+        end
+        if type(actor) == 'table' and typeof(actor.RootPart) == 'Instance' and actor.RootPart:IsA('BasePart') then
+            points[#points + 1] = bonePos(actor, actor.RootPart)
+        end
+        if #points == 0 and object._LastWorld then
+            points[1] = object._LastWorld
+        end
+        if #points == 0 then
+            return true
+        end
+        local origin = camera.CFrame.Position
+        local excluded = { model }
+        local localPlayer = game:GetService('Players').LocalPlayer
+        local own = localPlayer and localPlayer.Character
+        if own then
+            table.insert(excluded, own)
+        end
+        local anchors = workspace:FindFirstChild('HawkESPAnchors')
+        if anchors then
+            table.insert(excluded, anchors)
+        end
+        for _, point in ipairs(points) do
+            if rayReaches(origin, point, excluded) then
+                return true
+            end
+        end
+        return false
+    end
+
     local function hookObject(object)
         local render = object.Render
         object.Render = function(self, ...)
             local style = object.Style
             if style == nil then
                 return render(self, ...)
+            end
+            local anchor = object._anchor
+            if anchor ~= nil and anchor.offset ~= nil then
+                syncAnchor(anchor)
+                object.Root = anchor.part
+                object._onAnchor = true
+            elseif object._onAnchor then
+                object.Root = nil
+                object._onAnchor = nil
+            end
+            if style.VisibleCheck == true or style.VisibleOnly == true then
+                object._wallLeft = (object._wallLeft or 0) - 1
+                if object._wallLeft <= 0 or object._wallLast == nil then
+                    object._wallLast = wallVisible(object)
+                    object._wallLeft = math.max(style.VisibleEvery or 1, 1)
+                end
+                object._VisibleKnown = object._wallLast
+                object._VisibleCountdown = 1e9
             end
             if not object._skeletonHooked and object.Components.Skeleton then
                 object._skeletonHooked = true
@@ -2650,8 +2787,6 @@ do
         end
     end
 
-    -- The item a player holds, read the way the game's own ESP reads it: the equipped slot's item, named by its hero or
-    -- LOD model, or else by its item name. An empty slot is Unarmed. A Tool in the character is the fallback.
     local function heldItemOf(actor)
         if type(actor) ~= 'table' then return nil end
         local ok, name = pcall(function()
@@ -2677,7 +2812,6 @@ do
         return tool and tool.Name or nil
     end
 
-    -- Writes the kind's page onto one object. The lib draws the object from these values.
     local function applyStyle(object, want)
         local cfg = cfgOf[want.kind]
         local s = object.CurrentSettings
@@ -2686,12 +2820,9 @@ do
         s.Color = color
         s.MaxDistance = cfg.maxDist
         s.TextSize = cfg.textSize
-        -- The name, with the item a player holds after it while Held item is on. The lib reads the name on every frame.
         local held = cfg.tool and want.kind == 'player' and heldItemOf(want.actor) or nil
         s.Name = held and (tostring(want.name) .. ' [' .. held .. ']') or tostring(want.name)
-        -- Players, NPCs and zombies keep their health on their actor, which the lib reads through ESP.Adapter.Health.
         object.Actor = want.actor
-        -- The switches the lib reads while it draws this object (see GATED), with the kind's own values.
         object.Style = {
             Billboards = cfg.name or cfg.distText or cfg.speed,
             Distance = cfg.distText,
@@ -2711,7 +2842,6 @@ do
             FadeStart = cfg.fadeStart,
             ShowName = cfg.name,
         }
-        -- One Box switch: the type picks the 2D or the 3D box, so only one of the two draws.
         local is3D = cfg.boxType == '3D'
         local box = s.Box2D
         box.Enabled = cfg.box and not is3D
@@ -2775,7 +2905,8 @@ do
         end
         for model, want in pairs(wanted) do
             local object = espObjectOf[model]
-            if object == nil then
+            local parked = want.actor ~= nil and not model:IsDescendantOf(workspace)
+            if object == nil and (not parked or parkedSceneFor(model) ~= nil) then
                 local ok, made = pcall(function()
                     return esp:Add({ Model = model, Name = want.name, ESPType = 'Highlight' })
                 end)
@@ -2787,20 +2918,29 @@ do
                 end
             end
             if object then
+                if parked then
+                    local anchor = anchorFor(model)
+                    refreshAnchor(anchor, model, want.actor)
+                    object._anchor = anchor
+                else
+                    dropAnchor(model)
+                    object._anchor = nil
+                end
                 applyStyle(object, want)
+            end
+        end
+        for model in pairs(anchorOf) do
+            local want = wanted[model]
+            if want == nil or want.actor == nil or model:IsDescendantOf(workspace) then
+                dropAnchor(model)
             end
         end
     end
 
-    -- The preview shows the kind's own model: the nearest player, NPC or zombie the game has, a live one before a dead one.
-    -- The lib clones it and the ESP follows the copy. Without one, a zombie shows the game's zombie model and a player or
-    -- NPC shows your character, and the caption says which. The preview's ESP is styled from its page on each scan, and
-    -- drawn only while the menu is open.
     local previewNames = { player = 'Player', npc = 'NPC', zombie = 'Zombie' }
     local previewWords = { player = 'player', npc = 'NPC', zombie = 'zombie' }
     local previewWarned = false
 
-    -- The preview kind of an actor, by the same rule the scan uses for the objects. Nil when the actor is not one.
     local function previewKindOf(actor)
         local kind = Combat.Kind(actor)
         if kind == 'Players' then return 'player' end
@@ -2809,7 +2949,6 @@ do
         return nil
     end
 
-    -- The game's zombie model, the template the zombies are cloned from. Nil when the game does not have it.
     local function previewTemplate()
         local node = game:GetService('ReplicatedStorage')
         for _, name in ipairs({ 'Assets', 'Models', 'Character', 'Zombie' }) do
@@ -2821,7 +2960,6 @@ do
         return nil
     end
 
-    -- The name an actor gets on its ESP, the same name the scan gives it.
     local function previewLabelOf(kind, actor)
         local model = actor.Character
         if kind == 'player' then
@@ -2830,16 +2968,14 @@ do
                 return owner.DisplayName ~= '' and owner.DisplayName or owner.Name
             end
             return previewNames.player
-        elseif kind == 'zombie' then
-            return (model.Name:gsub('^AI_', ''):gsub('_+', ' '))
+        elseif ZOMBIE_SET[kind] then
+            local base = (model.Name:gsub('^AI_', ''):gsub('_+', ' '))
+            return base .. ' ' .. ZOMBIE_LABEL[zombieKeyOf(actor)]
         end
         return tostring(actor.DisplayName or model.Name)
     end
 
-    -- The stand-in for a kind: the nearest actor of it to the local character, a live one before a dead one. Without an
-    -- actor, a zombie shows the game's zombie model and the other kinds nothing. A pick is { actor?, model, label, dead }.
     local function previewPick(kind)
-        -- With every page off the scan does not run, so take a fresh look at the game's actors before picking.
         Combat.Sync()
         local localPlayer = game:GetService('Players').LocalPlayer
         local character = localPlayer and localPlayer.Character
@@ -2864,14 +3000,13 @@ do
         if best then
             return { actor = best, model = best.Character, label = previewLabelOf(kind, best), dead = not Combat.IsAlive(best) }
         end
-        local template = kind == 'zombie' and previewTemplate() or nil
+        local template = ZOMBIE_SET[kind] and previewTemplate() or nil
         if template then
-            return { model = template, label = previewNames.zombie, dead = false }
+            return { model = template, label = previewNames[kind], dead = false }
         end
         return nil
     end
 
-    -- The caption under the preview: the model's name, or why the preview shows a stand-in.
     local function previewCaptionOf(kind, pick)
         if pick == nil then
             return 'No ' .. previewWords[kind] .. ' in the game yet, showing your character'
@@ -2882,8 +3017,6 @@ do
         return pick.label .. (pick.dead and ' (dead)' or '')
     end
 
-    -- The viewport waits up to five seconds for a character when it is asked for the avatar, so the avatar is asked for
-    -- only while a character is in the game.
     local function characterReady()
         local localPlayer = game:GetService('Players').LocalPlayer
         return localPlayer ~= nil and localPlayer.Character ~= nil
@@ -2894,8 +3027,6 @@ do
         local now = os.clock()
         for _, item in ipairs(previews) do
             local kind = item.spec.key
-            -- Keep the pick while its model is still in the game and of this kind. Otherwise look again, at most once a
-            -- second, so an empty game costs little. Until then the preview keeps showing its clone.
             local pick = item.pick
             local still = pick ~= nil and pick.actor ~= nil and pick.model.Parent ~= nil and previewKindOf(pick.actor) == kind
             if not still and now >= (item.nextPick or 0) then
@@ -2909,7 +3040,6 @@ do
                 if okSet and set == true then
                     item.shown, item.pick = want, pick
                 else
-                    -- The model would not clone: show the avatar, and try again in a second rather than on every scan.
                     item.nextSet = now + 1
                     pick = nil
                     item.shown, item.pick = nil, nil
@@ -2933,11 +3063,15 @@ do
                     hookObject(object)
                 end
             end
-            if object and not object.Deleted and cfgOf[kind] then
+            local styleKind = kind
+            if kind == 'zombie' then
+                styleKind = pick and pick.actor and zombieKeyOf(pick.actor) or 'zombie_normal'
+            end
+            if object and not object.Deleted and cfgOf[styleKind] then
                 local label = pick and pick.label or previewNames[kind]
                 object.CurrentSettings.Name = label
                 object.CurrentSettings.Visible = open
-                applyStyle(object, { kind = kind, name = label, alive = not (pick and pick.dead), ally = false, actor = pick and pick.actor or nil })
+                applyStyle(object, { kind = styleKind, name = label, alive = not (pick and pick.dead), ally = false, actor = pick and pick.actor or nil })
             end
         end
     end
@@ -2969,14 +3103,11 @@ do
         espObjectOf, espNameOf = {}, {}
     end)
 end
--- ── VISUALS SETTINGS: the radar and rainbow overlay, night vision and the preset builder, on the native HawkTokaiLib page.
--- The text, visibility and skeleton switches are on each kind's own page (esp_block.lua).
 do
     local esp = Library.ESP
     local G = esp.GlobalConfig
     local Flags = HawkLib.Flags
 
-    -- The value of a control by its flag. Nil while the control does not exist.
     local function read(flag)
         local element = Flags[flag]
         if element == nil then return nil end
@@ -2988,7 +3119,6 @@ do
     local okSettings, errSettings = pcall(function()
         local page = Tabs.Visuals.Hawk:CreateSubTab({ Name = 'Settings' })
 
-        -- The radar sits in a corner and turns with the view; rainbow recolours every kind.
         local overlay = page:CreateGroupbox({ Name = 'Overlay', Side = 'Right' })
         local radar = overlay:CreateToggle({ Name = 'Radar', CurrentValue = false, Flag = 'esp_radar', Callback = function(on) G.Radar = on == true end })
         local radarOpts = overlay:DependencyBox({ Depends = radar, Value = true })
@@ -2996,7 +3126,6 @@ do
         radarOpts:CreateSlider({ Name = 'Radar size', Range = { 80, 220 }, Increment = 10, CurrentValue = 110, Suffix = ' px', Flag = 'esp_radarsize', Callback = function(v) G.RadarSize = tonumber(v) or 110 end })
         overlay:CreateToggle({ Name = 'Rainbow colours', CurrentValue = false, Flag = 'esp_rainbow', Callback = function(on) G.Rainbow = on == true end })
 
-        -- Night vision: one ColorCorrectionEffect in Lighting, with the look of the chosen preset.
         local nvEffect, nvActive, nvMode = nil, false, 'Night Vision'
         local NV_BUILTIN_CFG = {
             ['Night Vision'] = { Brightness = 0.5, Contrast = 0.1, Saturation = -0.8, TintColor = Color3.fromRGB(130, 255, 130) },
@@ -3235,17 +3364,15 @@ do
         return section:AddToggle({Text=text,Flag="movement_"..key,Default=false,
             Callback=function(v) M[key]=v end})
     end
-    toggle(left,"Speed", "Speed")
+    M.speedKey=toggle(left,"Speed", "Speed"):AddKeyPicker({Text="Speed Key",Flag="movement_speed_key",Default="None",Mode="Toggle",Callback=function() end})
     left:AddSlider({Text="Speed",Flag="movement_speed_value",Min=1,Max=150,Default=24,Rounding=1,Suffix=" studs/s",
         Callback=function(v) M.SpeedValue=v end})
-    M.speedKey=left:AddKeyPicker({Text="Speed Key",Flag="movement_speed_key",Default="None",Mode="Toggle",Callback=function() end})
     toggle(left,"No Movement Smoothing","Smoothing")
     toggle(left,"Auto Sprint","AutoSprint")
     toggle(left,"Air Strafe","AirStrafe")
     left:AddSlider({Text="Air Strafe Speed",Flag="movement_air_strafe_speed",Min=1,Max=150,Default=24,Rounding=1,Suffix=" studs/s",
         Callback=function(v) M.AirStrafeSpeed=v end})
-    toggle(left,"Bunny Hop","BunnyHop")
-    M.bunnyKey=left:AddKeyPicker({Text="Bunny Hop",Flag="movement_bunny_key",Default="None",Mode="Hold",Callback=function() end})
+    M.bunnyKey=toggle(left,"Bunny Hop","BunnyHop"):AddKeyPicker({Text="Bunny Hop",Flag="movement_bunny_key",Default="None",Mode="Hold",Callback=function() end})
     left:AddToggle({Text="No Jump Delay",Flag="movement_NoJumpDelay",Default=true,
         Callback=function(v) M.NoJumpDelay=v end})
 
@@ -3261,15 +3388,13 @@ do
         Default={"Vitamins","Bandage","Dressing"},Multi=true,Callback=function(v) M.HealItems=v end})
     right:AddSlider({Text="Heal Below",Flag="movement_heal_threshold",Min=1,Max=100,Default=75,Rounding=1,Suffix="%",
         Callback=function(v) M.HealThreshold=v end})
-    toggle(flight,"Fly","Fly")
+    M.flyKey=toggle(flight,"Fly","Fly"):AddKeyPicker({Text="Fly Key",Flag="movement_fly_key",Default="None",Mode="Toggle",Callback=function() end})
     flight:AddSlider({Text="Fly Speed",Flag="movement_fly_speed",Min=1,Max=150,Default=40,Rounding=1,Suffix=" studs/s",
         Callback=function(v) M.FlySpeed=v end})
-    M.flyKey=flight:AddKeyPicker({Text="Fly Key",Flag="movement_fly_key",Default="None",Mode="Toggle",Callback=function() end})
     toggle(flight,"Fly Noclip","Noclip")
-    toggle(modifier,"Fly Modifier","Modifier")
+    M.modifierKey=toggle(modifier,"Fly Modifier","Modifier"):AddKeyPicker({Text="Modifier Key",Flag="movement_modifier_key",Default="None",Mode="Hold",Callback=function() end})
     modifier:AddSlider({Text="Speed Multiplier",Flag="movement_fly_multiplier",Min=1,Max=5,Default=2,Rounding=.1,Suffix="x",
         Callback=function(v) M.Multiplier=v end})
-    M.modifierKey=modifier:AddKeyPicker({Text="Modifier Key",Flag="movement_modifier_key",Default="None",Mode="Hold",Callback=function() end})
     function M.IsLocal(ctrl)
         local service=Combat.Service()
         return M.active and service and service.Replicator and ctrl._localActor==service.Replicator.LocalActor
@@ -3297,7 +3422,6 @@ do
             elseif module.Name=="ActionInterface" and not M.medicalInterface then
                 local ok,value=pcall(require,module)
                 if ok and type(value)=="table" and type(value._medical)=="function" and type(value._getMedical)=="function" then
-                    -- Build the game's self-treatment callbacks without changing the radial menu.
                     local context={_getMedical=function() return 0,0,0 end}
                     local actions
                     context._setOptions=function(_,options)
@@ -3315,7 +3439,6 @@ do
         return Combat.MenuOpen() or Library:IsTyping()
             or not input or input.PauseOpen or input.InventoryOpen or input.RadialOpen
     end
-    -- The menus that block the actions: the window, typing, and the game's pause, inventory and radial menus.
     function M.MenusBlocked()
         local input=M.inputService
         if Combat.MenuOpen() or Library:IsTyping() then return true end
@@ -3356,7 +3479,6 @@ do
         elseif hasBandage then item="Bandage"
         elseif selected.Dressing and dressings>0 then item="Dressing" end
         if not item then return end
-        -- Vitamins keep healing over time. Wait before considering another consumable.
         M.nextHeal=now+(item=="Vitamins" and 8 or 3)
         local used,err=pcall(M.healActions[item])
         if not used then M.healError=tostring(err) end
@@ -3388,7 +3510,6 @@ do
         end
         if type(jump)~="function" then return end
         local previousUp=ctrl._up
-        -- Scope the cooldown override to this Bunny Hop request only.
         M.bunnyJumpingController=ctrl
         local ok,err=pcall(jump,true,false,false)
         M.bunnyJumpingController=nil
@@ -3413,7 +3534,6 @@ do
         local look=camera.CFrame.LookVector
         local yaw=math.atan2(-look.X,-look.Z)
         local direction=CFrame.Angles(0,yaw,0):VectorToWorldSpace(Vector3.new(input.X,0,input.Y).Unit)
-        -- The native controller still handles vertical motion and collision resolution.
         ctrl._groundedInputDirection=input
         M.airController=ctrl;M.airOriginalSpeed=ctrl.MoveSpeed
         M.airAppliedSpeed=M.AirStrafeSpeed*math.min(input.Magnitude,1)
@@ -3422,7 +3542,6 @@ do
     end
     function M.Install(class)
         local standing
-        -- shared.import belongs to the game's module environment, not the executor.
         local inspect=(debug and debug.getupvalues) or getupvalues
         if inspect then
             for _,fn in ipairs({class.new,class.Update}) do
@@ -3440,7 +3559,6 @@ do
             end
         end
         if standing==nil then
-            -- Some phones hide the controller upvalues. The enum is the same table the Enum module returns.
             for _,m in ipairs(Combat.AllModules()) do
                 if standing==nil and m.Name=="Enum" then
                     local okEnum,value=pcall(require,m)
@@ -3505,8 +3623,6 @@ do
             if M.Stamina then ctrl._exhaustStart=tick()-2;ctrl._exhausted=tick()-1 end
             if M.Smoothing then ctrl._lastMovement=input end
             if not (M.flyActive and M.CanMove(ctrl)) then
-                -- Request sprint before the native controller computes IsSprinting.
-                -- UI access stays in Heartbeat so it cannot interrupt native movement.
                 local actor=ctrl._localActor
                 local autoSprint=M.AutoSprint and M.sprintInputAllowed and standing~=nil
                     and not M.flyActive and M.CanMove(ctrl) and ctrl.HeightState==standing
@@ -3521,8 +3637,6 @@ do
                 if not result[1] then error(result[2],0) end
                 local hopOK,hopError=pcall(M.StepBunny,ctrl,os.clock())
                 if not hopOK then M.bunnyError=tostring(hopError);M.ResetBunny() end
-                -- FirearmInventory checks Actor.Sprinting even inside its yielding fire loop.
-                -- Keep physical sprint speed on the controller; expose a ready weapon pose.
                 if M.SprintCombat and M.CanMove(ctrl) then
                     M.sprintActor=ctrl._localActor;M.sprintController=ctrl
                     ctrl._localActor.Sprinting=false
@@ -3583,7 +3697,6 @@ do
         if not network or not states or states.Standing==nil or states.Falling==nil or states.Skydiving==nil then return false end
         local original=network.FireUnreliableServer
         local function wrapper(self,route,uid,x,y,z,orientation,sprinting,height,...)
-            -- Preserve position and physics; only normalize the local airborne replication state.
             if M.active and M.NoFallDamage and route=="ReplicateMovement" then
                 local current=Combat.Service()
                 local replica=current and current.Replicator
@@ -3667,15 +3780,12 @@ do
     Combat.Movement._miscSection = right
 end
 
--- ── SPINBOT ──────────────────────────────────────────────────────
 do
     local spinEnabled = false
     local spinSpeed = 20
     local spinHeartConn = nil
-    local spinCC = nil  -- hooked CharacterCamera ref
+    local spinCC = nil
 
-    -- Layer 1: hook CharacterCamera.Update (same technique as reference script)
-    -- Sets actor.Orientation/GoalOrientation/CameraX so the camera tracks the spin client-side
     local function hookCameraUpdate()
         if spinCC then return end
         local cc = getgenv and getgenv().CharacterCamera
@@ -3708,8 +3818,6 @@ do
         AimRunService:UnbindFromRenderStep("ERISKOI_Spinbot")
         if not spinEnabled then return end
         pcall(hookCameraUpdate)
-        -- Layer 2 (Heartbeat): drives actor orientation fields + actor.CFrame → replicator reads these
-        -- Layer 3 (RenderStep 2000): keeps visual root.CFrame in sync after character controller runs
         spinHeartConn = AimRunService.Heartbeat:Connect(function()
             local ok, svc = pcall(Combat.Service)
             local actor = ok and svc and svc.Replicator and svc.Replicator.LocalActor
@@ -3717,10 +3825,8 @@ do
             local root = actor.RootPart
             if not root then return end
             local yaw = (tick() * spinSpeed) % (math.pi * 2)
-            -- actor orientation fields (network replication path, same as reference script)
             actor.Orientation = yaw; actor.GoalOrientation = yaw
             actor.CameraX = yaw; actor.CameraY = 0
-            -- actor.CFrame rotation (BRM5 replication layer)
             if typeof(actor.CFrame) == "CFrame" then
                 actor.CFrame = CFrame.new(actor.Position) * CFrame.Angles(0, yaw, 0)
             end
@@ -3743,7 +3849,6 @@ do
     Combat.Movement._miscSection:AddSlider({Text="Spin Speed", Flag="spinbot_speed", Min=1, Max=100, Default=20, Rounding=1, Suffix="",
         Callback=function(v) spinSpeed=v end})
 
-    -- Third Person Unlock
     local tpEnabled = false
     Combat.Movement._miscSection:AddToggle({Text="Third Person Unlock", Flag="thirdperson_enabled", Default=false,
         Callback=function(v)
@@ -3969,7 +4074,6 @@ function Gun.TracerPoints(from,to,style,random)
                     local radius=math.min(length*.025,.65)
                     offset=cf.RightVector*random:NextNumber(-radius,radius)+cf.UpVector*random:NextNumber(-radius,radius)
                 elseif style=="DNA" then
-                    -- Keep the helix open through the middle; taper only its ends.
                     local angle=t*math.pi*2*turns+(strand-1)*math.pi*2/strands
                     local envelope=math.sin(math.min(1,math.min(t,1-t)*8)*math.pi*.5)
                     local radius=math.min(length*.03,.45)*envelope
@@ -4169,7 +4273,6 @@ GunTracerSection:AddSlider({Text="Duration",Flag="gun_tracer_duration",Min=.1,Ma
 GunTracerSection:AddSlider({Text="Width",Flag="gun_tracer_width",Min=.02,Max=.3,Rounding=.01,
     Default=.08,Callback=function(v) Gun.TracerWidth=v end})
 
--- BRM5 adapters verified against place version 10120.
 do
     local X: {[string]: any}={classes={},nextScan=0,saved={},active=true}
     local V: {[string]: any}={Speed=false,SpeedValue=80,Stability=false,FastStart=false,Fly=false,FlySpeed=60,Noclip=false,Bounce=false,bounceStates=setmetatable({},{__mode="k"}),keyState={}}
@@ -4206,14 +4309,12 @@ do
         end
     end
     local function toggle(section,text,state,key,flag)
-        section:AddToggle({Text=text,Flag=flag,Default=false,Callback=function(v) state[key]=v end})
+        return section:AddToggle({Text=text,Flag=flag,Default=false,Callback=function(v) state[key]=v end})
     end
     local function slider(section,text,state,key,flag,min,max,default,step,suffix)
         section:AddSlider({Text=text,Flag=flag,Min=min,Max=max,Default=default,Rounding=step,Suffix=suffix or "",
             Callback=function(v) state[key]=math.clamp(v,min,max) end})
     end
-    -- Build-time guard for the new control blocks: a block that throws reports its error
-    -- (warn + notification) instead of killing the rest of the menu build.
     local function safeBuild(label,fn)
         local ok,err=pcall(fn)
         if not ok then
@@ -4239,8 +4340,7 @@ do
     toggle(lockSec,"Instant Lockpick",LP,"Instant","interact_instant_lockpick")
     toggle(ml,"Extended Reach",A,"Reach","melee_extended_reach")
     slider(ml,"Reach Distance",A,"Distance","melee_reach_distance",0,20,8,.5," studs")
-    toggle(mr,"Auto Swing",A,"Aura","melee_kill_aura")
-    A.key=mr:AddKeyPicker({Text="Auto Swing Key",Flag="melee_aura_key",Default="None",Mode="Toggle",Callback=function() end})
+    A.key=toggle(mr,"Auto Swing",A,"Aura","melee_kill_aura"):AddKeyPicker({Text="Auto Swing Key",Flag="melee_aura_key",Default="None",Mode="Toggle",Callback=function() end})
     mr:AddDropdown({Text="Targets",Flag="melee_aura_targets",Options={"Zombie","NPC","Player"},Default={"Zombie","NPC","Player"},Multi=true,
         Callback=function(values)
             local selected={};local map={Zombie="Zombies",NPC="NPCs",Player="Players"}
@@ -4249,20 +4349,17 @@ do
             A.Targets=selected
         end})
 
-    -- Net link: remote lookup and payload encoding used by the lockpick instant-complete path.
     local NetLink = { _net = nil, _remote = nil, _netRetry = 0 }
     local function NetLink_findNet()
         if NetLink._net then return NetLink._net end
         if os.clock() < NetLink._netRetry then return nil end
         NetLink._netRetry = os.clock() + 1
-        -- Method 0: shared.import("network") — cleanest, verified via oldvis RSpy dump
         if shared and type(shared.import) == "function" then
             local ok, net = pcall(function() return shared.import("network") end)
             if ok and net and rawget(net, "_key") and rawget(net, "_code") then
                 NetLink._net = net; return net
             end
         end
-        -- Method 1: getupvalues on Replicator.Update
         local inspect = (debug and debug.getupvalues) or getupvalues
         local svc = Combat.Service()
         local rep = svc and svc.Replicator
@@ -4277,7 +4374,6 @@ do
                 end
             end
         end
-        -- Method 2: GC scan — cipher net (_code+_key+_events) OR direct net (FireServer+_events)
         local gok, gc = pcall(function() return filtergc("table") end)
         if not gok then gok, gc = pcall(function() return getgc(true) end) end
         if gok and gc then
@@ -4286,7 +4382,6 @@ do
                 local k  = rawget(v, "_key")
                 local co = rawget(v, "_code")
                 local ev = rawget(v, "_events")
-                -- Cipher net pattern: _code (UUID) + _key (5 nums) + _events
                 if type(k)=="table" and #k>=5
                     and type(co)=="string" and co:match("^%x+%-%x+%-%x+%-%x+%-%x+$")
                     and type(ev)=="table" then
@@ -4294,7 +4389,6 @@ do
                     for _, n in ipairs(k) do if type(n)~="number" then allNums=false; break end end
                     if allNums then NetLink._net = v; return v end
                 end
-                -- Direct net pattern: FireServer method + known event keys
                 if type(rawget(v, "FireServer"))=="function" and type(ev)=="table" then
                     if rawget(ev, "ReplicateBulkActor") ~= nil or rawget(ev, "RegisterActor") ~= nil then
                         NetLink._net = v; return v
@@ -4305,7 +4399,6 @@ do
         return nil
     end
 
-    -- RemoteEvent via ReplicatedStorage.Events — fallback for cipher path (oldvis verified)
     local function NetLink_getRemote()
         if NetLink._remote and NetLink._remote.Parent then return NetLink._remote end
         local ev = game:GetService("ReplicatedStorage"):FindFirstChild("Events")
@@ -4319,7 +4412,6 @@ do
         return nil
     end
 
-    -- XOR-rotation cipher — exact match from Flux_client.lua, verified vs RSpy dump (oldvis)
     local function NetLink_netEncode(jsonStr, key)
         local result = ""
         for i = 1, #jsonStr do
@@ -4337,7 +4429,6 @@ do
     end
 
     local function NetLink_fire(net, ...)
-        -- Cipher path: net has _code + _key — fire encoded payload via RemoteEvent:FireServer
         local code = rawget(net, "_code")
         local key  = rawget(net, "_key")
         if type(code)=="string" and type(key)=="table" and #key>=5 then
@@ -4355,7 +4446,6 @@ do
                 end
             end
         end
-        -- Direct path: net.FireServer handles encoding internally
         local ok = pcall(net.FireServer, net, ...)
         if not ok then NetLink._net = nil end
     end
@@ -4369,12 +4459,10 @@ do
     toggle(vl,"Stability Assist",V,"Stability","vehicle_stability")
     toggle(vl,"Bounce Mode",V,"Bounce","vehicle_bounce")
     toggle(vl,"Heli Fast Startup",V,"FastStart","vehicle_heli_start")
-    toggle(vr,"Vehicle Fly",V,"Fly","vehicle_fly")
-    V.key=vr:AddKeyPicker({Text="Vehicle Fly Key",Flag="vehicle_fly_key",Default="None",Mode="Toggle",Callback=function() end})
+    V.key=toggle(vr,"Vehicle Fly",V,"Fly","vehicle_fly"):AddKeyPicker({Text="Vehicle Fly Key",Flag="vehicle_fly_key",Default="None",Mode="Toggle",Callback=function() end})
     slider(vr,"Fly Speed",V,"FlySpeed","vehicle_fly_speed",1,2000,60,1," studs/s")
     toggle(vr,"Vehicle Noclip",V,"Noclip","vehicle_noclip")
 
-    -- ── Vehicle Teleporter ─────────────────────────────────────────────────────
     local VTEL_PATH = "Tokaihub/BRM5/veh_coords.json"
     local vtel_coords = {}
 
@@ -4482,7 +4570,7 @@ do
     vtel_load()
 
     local vtpSection = vp:AddSection({Title="Teleporter", Side="Left"})
-    local vtpGroup = vp.Groups[#vp.Groups]  -- raw LinoriaLib groupbox (section wrapper has no AddButton)
+    local vtpGroup = vp.Groups[#vp.Groups]
 
     vtpGroup:AddDropdown("tp_saved_coords", {
         Text     = "Saved Coordinates",
@@ -4503,7 +4591,6 @@ do
             return
         end
         local cf = controller._vehicle.CFrame
-        -- A typed name is kept as it is, trimmed and 32 characters at most. An empty name gets the next "Coord N".
         local typed = tostring(Options["tp_coord_name"] and Options["tp_coord_name"].Value or ""):match("^%s*(.-)%s*$"):sub(1, 32)
         local name = typed
         if name == "" then
@@ -4554,7 +4641,6 @@ do
         Options["tp_saved_coords"]:SetValue(names[1])
         Library:Notify("Deleted: "..sel, 3)
     end)
-    -- ───────────────────────────────────────────────────────────────────────────
 
     local tp=TurretPage
     local ts=tp:AddSection({Title="Turret",Side="Left"})
@@ -4579,10 +4665,6 @@ do
             field(c,"RPM",T.RPM,T.RPMValue);field(c,"Barrel_Spread",T.NoSpread,0)
             field(c,"Recoil_Base",T.NoRecoil,Vector2.zero);field(c,"Recoil_Range",T.NoRecoil,Vector2.zero)
         end
-        -- TurretController.Update: "if ctrl._limit and ctrl._limit<360 then <clamp to cone, return early> end".
-        -- Below that limit it also skips the FireServer("ReplicateTurret",...) call entirely, so
-        -- lifting it doesn't just unclamp the view -- it lets the full-circle facing actually reach
-        -- the server through the same remote a legitimate turn already uses.
         field(ctrl,"_limit",T.Rotation360,360)
     end
     local installers={}
@@ -4687,7 +4769,6 @@ do
         local service=Combat.Service()
         local replicator=service and service.Replicator
         local best,bestPart,nearest=nil,nil,range
-        -- Read the actor registry directly so melee works without any firearm feature enabled.
         local function consider(target,part)
             if not part or not part.Parent then return end
             local delta=Combat.PartPosition(target,part)-origin
@@ -4715,7 +4796,6 @@ do
     installers.MeleeInventoryReplicator=function(c)
         Gun.Hook(c,"Impact",function(original) return function(self,direction,...)
             if self._actor==actor() and A.auraActive then
-                -- Recheck after the swing delay: targets can move, die or become occluded.
                 local weapon=Combat.Weapon()
                 if not weapon or weapon._firearm or X.meleeWeapon~=weapon then return end
                 A.targetActor,A.target=A.SelectTarget(self._actor,weapon)
@@ -4800,7 +4880,6 @@ do
                 bounce.phase=(bounce.phase+step*math.pi*2/1.9)%(math.pi*2)
                 local target=(V.Bounce and eligible) and 1 or 0
                 bounce.blend+=(target-bounce.blend)*(1-math.exp(-step*3))
-                -- Vary compression and rebound timing while the native springs move the body.
                 local wave=math.sin(bounce.phase+.22*math.sin(bounce.phase))
                 if eligible and bounce.blend>.001 then
                     for _,suspension in pairs(solver._suspensions or {}) do
@@ -4859,8 +4938,6 @@ do
         end
         if w and not w._firearm and type(w._distance)=="number" then
             field(w,"_distance",A.Reach,A.Distance)
-            -- Fast swing: scale the swing cadence (_timer) and Slash->Impact gap (_delay) together.
-            -- field() keeps the original values, so turning it off restores them exactly.
             if A.FastSwing and type(w._timer)=="number" and type(w._delay)=="number" then
                 local savedW=X.saved[w]
                 local baseTimer=savedW and savedW._timer and savedW._timer.value or w._timer
@@ -4931,7 +5008,6 @@ local function wm_setVisible(control, visible)
     elseif control.DisplayFrame then control.DisplayFrame.Visible = visible end
 end
 
--- Snapshot the game's original lighting so each toggle can restore on disable.
 local WMBackup = {
     Ambient = WMLighting.Ambient, OutdoorAmbient = WMLighting.OutdoorAmbient,
     ColorShift_Top = WMLighting.ColorShift_Top, ColorShift_Bottom = WMLighting.ColorShift_Bottom,
@@ -4970,7 +5046,6 @@ function Booster.Save(object,property,value,hidden)
         return true
     end)
     if not written or not changed then return end
-    -- Keep restoration data only for properties that were actually changed.
     local record=Booster.seen[object]
     if not record then
         record={object=object,values={}}
@@ -5013,7 +5088,6 @@ function Booster.Scan()
     Booster.queue=workspace:GetDescendants()
     for _,object in ipairs(WMLighting:GetDescendants()) do table.insert(Booster.queue,object) end
     Booster.cursor=1
-    -- Terrain decoration controls the procedural grass, including streamed terrain.
     Booster.Save(workspace.Terrain,"Decoration",false,true)
     Booster.Save(workspace.Terrain,"WaterWaveSize",0)
     Booster.Save(workspace.Terrain,"WaterWaveSpeed",0)
@@ -5103,7 +5177,6 @@ function WM.RestoreFullbright()
     WM.fullbright.saved = nil
 end
 
--- Reapply enabled groups every frame so the game can't overwrite them.
 function WM.Apply()
     if WM.ambient.enabled then
         WMLighting.Ambient = WM.ambient.a
@@ -5144,7 +5217,6 @@ function WM.Apply()
 end
 table.insert(Combat.connections, AimRunService.RenderStepped:Connect(WM.Apply))
 
--- ── World ─────────────────────────────────────────────────────
 local WMWorld = VisualsPage:AddSection({ Title = "World", Side = "Left" })
 WMWorld:AddToggle({Text="FPS Booster",Flag="wm_fps_booster",Default=false,Callback=Booster.SetEnabled})
 
@@ -5257,7 +5329,6 @@ wm_setVisible(wmFogStart, false)
 wm_setVisible(wmFogEnd, false)
 wm_setVisible(wmFogColor, false)
 
--- ── Lighting ──────────────────────────────────────────────────
 local WMLight = VisualsPage:AddSection({ Title = "Lighting", Side = "Right" })
 
 WMLight:AddToggle({
@@ -5324,7 +5395,6 @@ wm_setVisible(wmExposure, false)
 wm_setVisible(wmDiffuse, false)
 wm_setVisible(wmSpecular, false)
 
--- ── Graphics ──────────────────────────────────────────────────
 local WMGraphics = VisualsPage:AddSection({ Title = "Graphics", Side = "Right" })
 
 local wmShadowSoftness, wmTechDropdown
@@ -5416,8 +5486,6 @@ Library:OnUnload(function()
 end)
 
 
--- The UI Settings tab, laid out like the example's Settings tab: Interface and Configs on the left, then the config
--- addon's Overlays and Font groups and the Themes picker on the right.
 do
     local UISettings = Tabs['UI Settings'].Hawk
 
@@ -5477,17 +5545,13 @@ do
         end,
     })
 
-    -- The keybind list and the watermark start on, so the Overlays group shows them on.
     HawkWindow:SetKeybindListVisible(true)
     HawkWindow:SetWatermarkVisible(true)
 
-    -- The config addon builds the Configs groupbox, and its Overlays and Font groups beside it.
     UISettings:CreateConfigManager({ Name = 'Configs', Side = 'Left' })
     UISettings:CreateThemeManager({ Name = 'Themes', Side = 'Right' })
 end
 
--- ────────────────────────────────────────────────────────────────────────────
 
 
--- Autoload: the config marked as autoload in the Configs group is applied once every control exists.
 HawkWindow:LoadAutoload()
