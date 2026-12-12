@@ -294,10 +294,10 @@ do
 	function Library:CreateWindow(opts)
 		opts = opts or {}
 		local icon = opts.Icon
-		if type(icon) == "string" and icon:find("^https?://") then icon = nil end
+		if type(icon) == "string" and (icon == "" or icon:find("^https?://")) then icon = nil end
 		Window = Hawk:CreateWindow({
 			Name = opts.Title or "TokaiHub",
-			Icon = icon or "shield",
+			Icon = icon,
 			ToggleUIKeybind = opts.ToggleKeybind or "RightShift",
 			ConfigurationSaving = { FolderName = "TokaiHub" },
 			Home = true,
@@ -1164,7 +1164,7 @@ end)()
 		TabSwipeFrom = "Auto",
 	})
 
-	obj18:SetBackgroundImage("https://chaton-images.s3.us-east-2.amazonaws.com/AOI2n8iAAVurgDr1BYNjOetNXfImUikIINPiw3Mtc5ncExwgrNBbJWxJVUdCJ1Fr_3400x2200x2064384.jpeg")
+	pcall(function() obj18:SetBackground("Deep Violet") end)
 
 	task.defer(function()
 		local screenGui3 = lib.ScreenGui
@@ -1732,7 +1732,7 @@ do
 		end
 	end)
 
-	obj20:AddUIPassthrough("HomeAvatar", { Instance = frame, Height = 110 })
+	pcall(function() obj20:CreateImage({ Name = "Avatar", Image = "Avatar", Height = 110 }) end)
 	local name = value28.Name
 	local obj22 = obj20:AddLabel(("%s: %s"):format(func25("Username", "Username"), name))
 	local userId = value28.UserId
