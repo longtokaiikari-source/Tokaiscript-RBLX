@@ -18531,6 +18531,120 @@ list1.getZombiesInRadius = function(param75)
 	return tbl54
 end
 
+list1.auraCooldown = 0.12
+
+list1.getSwingArgs = function(tool)
+	local anims = tool and tool:FindFirstChild("Animations")
+	if anims then
+		if anims:FindFirstChild("SwingRight") then
+			return "Side", "Right"
+		elseif anims:FindFirstChild("SwingLeft") then
+			return "Side", "Left"
+		elseif anims:FindFirstChild("SwingDown") then
+			return "Over", "Up"
+		elseif anims:FindFirstChild("Thrust") then
+			return "Down", "Down"
+		end
+	end
+	return "Side", "Right"
+end
+
+list1.getAuraMaxHits = function(tool)
+	local config = tool:FindFirstChild("Configuration")
+	local maxHits = (config and config:GetAttribute("MaxHits")) or 3
+	local character = localPlayer.Character
+	if character and character:HasTag("Charging") then
+		maxHits += 2
+	end
+	local buff = tool:FindFirstChild("HitIncreaseBuff")
+	if buff then
+		maxHits += buff.Value
+	end
+	return math.max(1, maxHits)
+end
+
+list1.isBayonetTool = function(tool)
+	local name = tool.Name:lower()
+	return (name:find("musket") or name:find("flintlock") or name:find("bayonet")) ~= nil
+end
+
+list1.fireSwing = function(remoteEvent, cat, swingType)
+	pcall(function()
+		remoteEvent:FireServer("PrepareSwing")
+		remoteEvent:FireServer("Swing", cat, swingType)
+	end)
+end
+
+list1.fireZombieHit = function(remoteEvent, zombie, rootPos, swingType, isBayonet)
+	local head = zombie:FindFirstChild("Head")
+	local orig = zombie:FindFirstChild("Orig")
+	local entity = (orig and orig:IsA("ObjectValue") and orig.Value) or zombie
+	if not (head and entity) then
+		return false
+	end
+	local base = head.Position
+	local randPos = Vector3.new(
+		base.X + math.random(-10, 10) * 0.01,
+		base.Y + math.random(-10, 10) * 0.01,
+		base.Z + math.random(-10, 10) * 0.01
+	)
+	if isBayonet then
+		pcall(function()
+			remoteEvent:FireServer("Bayonet_HitZombie", entity, randPos, true, "Head", swingType)
+		end)
+	else
+		local dir = randPos - rootPos
+		local dSq = dir.X * dir.X + dir.Y * dir.Y + dir.Z * dir.Z
+		local scale = (dSq > 1) and (25 / math.sqrt(dSq)) or 25
+		pcall(function()
+			remoteEvent:FireServer("HitZombieZM", entity, randPos, true, dir * scale, "Head", Vector3.new(0, 1, 0), swingType)
+		end)
+	end
+	return true
+end
+
+list1.auraCycle = function(tool, zombies, maxHits)
+	local remoteEvent = tool and tool:FindFirstChild("RemoteEvent")
+	local character = localPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if not (remoteEvent and root) then
+		return 0
+	end
+
+	local valid = {}
+	for _, zombie in zombies do
+		if #valid >= maxHits then
+			break
+		end
+		if zombie and zombie.Parent and not zombie:HasTag("Invincible") and zombie:FindFirstChild("Head") then
+			table.insert(valid, zombie)
+		end
+	end
+	if #valid == 0 then
+		return 0
+	end
+
+	local isBayonet = list1.isBayonetTool(tool)
+	local cat, swingType = list1.getSwingArgs(tool)
+	if isBayonet then
+		swingType = "Up"
+		pcall(function()
+			remoteEvent:FireServer("ThrustBayonet", swingType)
+		end)
+	else
+		list1.fireSwing(remoteEvent, cat, swingType)
+	end
+
+	local sent = 0
+	for _, zombie in valid do
+		if list1.fireZombieHit(remoteEvent, zombie, root.Position, swingType, isBayonet) then
+			sent += 1
+		end
+	end
+	return sent
+end
+
+
 list1.fireMeleeHit = function(obj166, param76, instance42, param77, num53)
 	if not obj166 or not instance42 or not instance42.Parent then
 		return
@@ -18539,15 +18653,18 @@ list1.fireMeleeHit = function(obj166, param76, instance42, param77, num53)
 	if param76 then
 		local orig = instance42:FindFirstChild("Orig")
 		orig = orig and orig.Value or instance42
-		obj166:FireServer("ThrustBayonet")
-		obj166:FireServer("Bayonet_HitZombie", orig, param77, true, "Head", "Down")
+		obj166:FireServer("ThrustBayonet", "Up")
+		obj166:FireServer("Bayonet_HitZombie", orig, param77, true, "Head", "Up")
 		orig:SetAttribute("WepHitID", clock2())
 		orig:SetAttribute("WepHitDirection", num53 * 10)
 		orig:SetAttribute("WepHitPos", param77)
 	else
-		obj166:FireServer("Swing", "Thrust")
-		obj166:FireServer("PrepareSwing")
-		obj166:FireServer("HitZombieM", instance42, param77, true, param77, "Head", num53)
+		local character = localPlayer.Character
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		list1.fireSwing(obj166, "Side", "Right")
+		if root then
+			list1.fireZombieHit(obj166, instance42, root.Position, "Right", false)
+		end
 	end
 end
 
@@ -18752,50 +18869,20 @@ list1.attackLoop = function()
 			task.wait(0.1)
 		else
 			local obj169 = list1.getHeldMelee()
+			local list19 = list1.buildAttackTargets()
 
-			if obj169 then
-				local obj170 = obj169.Name:lower()
-				local pos = obj170:find("musket") or obj170:find("flintlock") or obj170:find("bayonet")
-				local remoteEvent = obj169:FindFirstChild("RemoteEvent")
-				local character = localPlayer.Character
-				character = character and character:FindFirstChild("Head")
-				local list19 = list1.buildAttackTargets()
-
-				if remoteEvent then
-					for _, value287 in list19 do
-						local zombie = value287.zombie
-
-						if zombie and zombie.Parent then
-							local head = zombie:FindFirstChild("Head")
-
-							if head then
-								local position = head.Position
-								local unit = character and (position - character.Position).Unit or Vector3.new(0, 1, 0)
-
-								pcall(function()
-									list1.fireMeleeHit(remoteEvent, pos, zombie, position, unit)
-								end)
-							end
-						end
-					end
+			if obj169 and #list19 > 0 then
+				local zombies = {}
+				for _, value288 in list19 do
+					table.insert(zombies, value288.zombie)
 				end
-
-				if #list19 > 0 then
-					local currentAttackTargets = {}
-
-					for _, value288 in list19 do
-						table.insert(currentAttackTargets, value288.zombie)
-					end
-
-					list1.currentAttackTargets = currentAttackTargets
-				else
-					list1.currentAttackTargets = {}
-				end
+				local sent = list1.auraCycle(obj169, zombies, list1.getAuraMaxHits(obj169))
+				list1.currentAttackTargets = sent > 0 and zombies or {}
 			else
 				list1.currentAttackTargets = {}
 			end
 
-			task.wait(0.05)
+			task.wait(list1.auraCooldown)
 		end
 	end
 end
@@ -20018,7 +20105,7 @@ do
 						if param94 then
 							obj.remoteEvent:FireServer("ThrustCharge", value311, position, hit.Normal)
 						else
-							obj.remoteEvent:FireServer("HitZombieM", value311, position, true, position, str13, head)
+							obj.remoteEvent:FireServer("HitZombieZM", value311, position, true, head * 25, str13, hit.Normal, "Side")
 						end
 
 						list1.lastZombieHitTime[obj179] = result34
@@ -20546,28 +20633,16 @@ do
 
 							local flag154 = min(list1.attackCount, #tbl66)
 							local result36 = clock()
-
+							local qsZombies = {}
 							for i = 1, flag154 do
 								local zombie = tbl66[i].zombie
-
 								if not list1.qingShuiAura.lastAttackTime[zombie] or result36 - list1.qingShuiAura.lastAttackTime[zombie] > 0.05 then
-									local remoteEvent = obj181:FindFirstChild("RemoteEvent")
-
-									if remoteEvent then
-										local head = zombie:FindFirstChild("Head")
-
-										if head then
-											local character2 = localPlayer.Character
-											character2 = character2 and character2:FindFirstChild("Head")
-											local position = head.Position
-											character2 = character2 and (position - character2.Position).Unit or Vector3.new(0, 1, 0)
-											remoteEvent:FireServer("Swing", "Thrust")
-											remoteEvent:FireServer("PrepareSwing")
-											remoteEvent:FireServer("HitZombieM", zombie, position, true, position, "Head", character2)
-											list1.qingShuiAura.lastAttackTime[zombie] = result36
-										end
-									end
+									table.insert(qsZombies, zombie)
 								end
+							end
+							local hitCount = list1.auraCycle(obj181, qsZombies, list1.getAuraMaxHits(obj181))
+							for i = 1, hitCount do
+								list1.qingShuiAura.lastAttackTime[qsZombies[i]] = result36
 							end
 
 							if flag154 > 0 then
