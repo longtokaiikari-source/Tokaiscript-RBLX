@@ -299,7 +299,7 @@ do
 			Icon = icon or "shield",
 			ToggleUIKeybind = opts.ToggleKeybind or "RightShift",
 			ConfigurationSaving = { FolderName = "TokaiHub" },
-			Home = false,
+			Home = true,
 			Loading = { Enabled = true, Title = "TokaiHub", Text = "Starting" },
 			Backdrop = { Weather = "None" },
 		})
@@ -1676,7 +1676,7 @@ end)()
 	end)
 
 	tbl2 = {
-		Home = obj18:AddTab("Home", "house"),
+		Home = obj18:AddTab("Account", "user"),
 		Main = obj18:AddTab("Main & Combat", "sword"),
 		Auto = obj18:AddTab("Other & ESP", "eye"),
 		Minor = obj18:AddTab("Protection", "shield"),
@@ -1760,6 +1760,8 @@ do
 	})
 
 	local obj26 = tbl2.Home:AddGroupbox({ Side = "Left", Name = "Info", IconName = "info", Description = "Version info" })
+obj26:AddLabel("TokaiHub")
+obj26:AddLabel("UI: HawkTokaiLib")
 	local str3 = "Unknown"
 
 	pcall(function()
@@ -20625,6 +20627,7 @@ lib:OnUnload(function()
 end)
 
 local obj182 = tbl2.Settings:AddLeftGroupbox("Menu")
+obj182:AddLabel("Settings are locked.")
 
 
 
@@ -20746,8 +20749,6 @@ lib3:SetLibrary(lib)
 lib3:IgnoreThemeSettings()
 lib2:SetFolder("MyScriptTheme")
 lib3:SetFolder("MyScriptConfig")
-lib3:BuildConfigSection(tbl2.Settings)
-pcall(function() tbl2.Settings:CreateThemeManager({ Name = "Themes", Side = "Right" }) end)
 lib.Scheme.BackgroundColor = color(8, 14, 26)
 lib.Scheme.MainColor = color(18, 32, 56)
 lib.Scheme.AccentColor = color(80, 200, 255)
