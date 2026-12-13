@@ -56,12 +56,6 @@ end
 
 func1 = func2()
 
-if getgenv().TokaiHubLoaded then
-	game:GetService("StarterGui"):SetCore("SendNotification", { Title = "TokaiHub", Text = "Already Executed!", Duration = 3 })
-	return
-end
-
-getgenv().TokaiHubLoaded = true
 local obj2, obj3, lib, lib2, lib3, options, toggles, list1, lib4, func4
 local obj4, obj5, obj6, obj7, obj8, obj9, obj10, obj11, localPlayer, flag1
 local tbl1, func5, func6, func7, tbl2
@@ -1739,11 +1733,6 @@ do
 
 	local str2 = "Unknown"
 
-	pcall(function()
-		if identifyexecutor then
-			str2 = identifyexecutor()
-		end
-	end)
 
 	local frame = Instance.new("Frame")
 	frame.BackgroundTransparency = 1
@@ -2526,6 +2515,7 @@ obj32:AddToggle("FlyAwayToggle", {
 list1.invisScript = list1.invisScript or { enabled = false, cleanup = nil }
 
 list1.startInvisScript = function()
+	do return end
 	if list1.invisScript.enabled then
 		return
 	end
@@ -2700,18 +2690,6 @@ list1.stopInvisScript = function()
 		end
 	end)
 end
-
-obj32:AddToggle("InvisScriptToggle", {
-	Text = "Open Invisible Hotbar",
-	Default = false,
-	Callback = function(value)
-		if value then
-			list1.startInvisScript()
-		else
-			list1.stopInvisScript()
-		end
-	end,
-})
 
 do
 	local obj40 = tbl2.AutoFunc:AddGroupbox({ Side = "Left", Name = "Automation", IconName = "zap", Description = "Auto dig/pickup" })
@@ -5283,22 +5261,6 @@ obj56:AddToggle("PvpAimbotToggle", {
 	end,
 })
 
-obj56:AddToggle("PvpSilentToggle", {
-	Text = "Enable Silent",
-	Default = false,
-	Callback = function(silentMode)
-		list8.silentMode = silentMode
-
-		if list8.aimEnabled then
-			if silentMode then
-				list8.setupSilentHook()
-			else
-				list8.removeSilentHook()
-			end
-		end
-	end,
-})
-
 obj56:AddDropdown("PvpAimPart", {
 	Text = "Aim Part",
 	Values = { "Head", "Body" },
@@ -5887,7 +5849,7 @@ do
 			return
 		end
 
-		if type(hookmetamethod) ~= "function" then
+		if true then
 			warn("Silent aim requires hookmetamethod")
 			return
 		end
@@ -6555,7 +6517,7 @@ list1.disguise.changeNameOnly = function(flag50)
 	end))
 end
 
-if hookmetamethod then
+if false then
 	local value98 = nil
 
 	local function func31(flag53, ...)
@@ -9199,7 +9161,7 @@ do
 			return
 		end
 
-		if type(hookmetamethod) ~= "function" then
+		if true then
 			warn("Silent Aim: hookmetamethod not available")
 			return
 		end
@@ -9312,91 +9274,8 @@ do
 	local obj119 = tbl2.Main:AddGroupbox({ Side = "Left", Name = "Silent Aim", IconName = "target", Description = "Auto-aim" })
 	obj119:AddLabel("Target")
 
-	obj119:AddToggle("SilentAimBomber", {
-		Text = "Aim Bomber",
-		Default = false,
-		Tooltip = func6("When enabled, auto-aims at Bombers"),
-		Callback = function(bomber)
-			list1.silentAim.bomber = bomber
-			func63()
-		end,
-	})
-
-	obj119:AddToggle("SilentAimCuirassier", {
-		Text = "Aim Cuirassier",
-		Default = false,
-		Tooltip = func6("When enabled, auto-aims at Cuirassiers"),
-		Callback = function(cuirassier)
-			list1.silentAim.cuirassier = cuirassier
-			func63()
-		end,
-	})
-
-	obj119:AddToggle("SilentAimRunner", {
-		Text = "Aim Runner",
-		Default = false,
-		Tooltip = func6("When enabled, auto-aims at Runner zombies"),
-		Callback = function(runner)
-			list1.silentAim.runner = runner
-			func63()
-		end,
-	})
-
-	obj119:AddToggle("SilentAimZapper", {
-		Text = "Aim Zapper",
-		Default = false,
-		Tooltip = func6("When enabled, auto-aims at Zapper zombies"),
-		Callback = function(zapper)
-			list1.silentAim.zapper = zapper
-			func63()
-		end,
-	})
-
-	obj119:AddToggle("SilentAimIgniter", {
-		Text = "Aim Igniter",
-		Default = false,
-		Tooltip = func6("When enabled, auto-aims at Igniters"),
-		Callback = function(igniter)
-			list1.silentAim.igniter = igniter
-			func63()
-		end,
-	})
-
-	obj119:AddToggle("SilentAimShambler", {
-		Text = "Aim Normal Zombie",
-		Default = false,
-		Tooltip = func6("When enabled, auto-aims at normal zombies"),
-		Callback = function(shambler)
-			list1.silentAim.shambler = shambler
-			func63()
-		end,
-	})
-
-	obj119:AddToggle("SilentAimHeadless", {
-		Text = "Aim Headless",
-		Default = false,
-		Callback = function(headless)
-			list1.silentAim.headless = headless
-
-			if not headless then
-				silentAim.hideIndicator()
-			end
-
-			func63()
-		end,
-	})
-
 	obj119:AddDivider()
 	obj119:AddLabel("Settings")
-
-	obj119:AddToggle("SilentAimWallCheck", {
-		Text = "Wall Check",
-		Default = true,
-		Tooltip = func6("When enabled, won't aim at zombies behind walls"),
-		Callback = function(checkWalls)
-			silentAim.CHECK_WALLS = checkWalls
-		end,
-	})
 
 	list1.noRecoilEnabled = false
 	list1.disabledRecoilConnections = nil
@@ -9410,7 +9289,7 @@ do
 					return
 				end
 
-				if type(getconnections) ~= "function" then
+				if true then
 					return
 				end
 				local disabledRecoilConnections = {}
@@ -9457,23 +9336,6 @@ do
 		end
 	end)
 
-	obj119:AddToggle("NoRecoilToggle", {
-		Text = "No Recoil",
-		Default = false,
-		Tooltip = func6("Disables gun recoil"),
-		Callback = function(value)
-			list1.toggleNoRecoil(value)
-		end,
-	})
-
-	obj119:AddToggle("SilentAimPrediction", {
-		Text = "Prediction Shot",
-		Default = false,
-		Callback = function(predictionEnabled)
-			silentAim.PREDICTION_ENABLED = predictionEnabled
-		end,
-	})
-
 	obj119:AddSlider("SilentAimRange", {
 		Text = "Aim Distance",
 		Default = 200,
@@ -9487,26 +9349,6 @@ do
 
 	obj119:AddDivider()
 	obj119:AddLabel("FOV Settings")
-
-	obj119:AddToggle("SilentAimFOVToggle", {
-		Text = "Enable FOV",
-		Default = false,
-		Tooltip = func6("Only aims within the FOV range"),
-		Callback = function(silentAimUseFov)
-			silentAim.SILENT_AIM_USE_FOV = silentAimUseFov
-			silentAim.UpdateSilentAimFovCircle()
-		end,
-	})
-
-	obj119:AddToggle("SilentAimShowFOV", {
-		Text = "Show FOV Circle",
-		Default = false,
-		Tooltip = func6("Shows the aimbot FOV range"),
-		Callback = function(silentAimShowFov)
-			silentAim.SILENT_AIM_SHOW_FOV = silentAimShowFov
-			silentAim.UpdateSilentAimFovCircle()
-		end,
-	})
 
 	obj119:AddSlider("SilentAimFOVSize", {
 		Text = "FOV Size",
@@ -10758,7 +10600,7 @@ list1.setupFifeHook = function()
 		return
 	end
 
-	if type(hookmetamethod) ~= "function" then
+	if true then
 		warn("Auto Fife: hookmetamethod not available")
 		return
 	end
@@ -10811,15 +10653,6 @@ list1.toggleAutoFife = function(fifeAccuracyEnabled)
 		list1.removeFifeHook()
 	end
 end
-
-obj129:AddToggle("AutoFifeToggle", {
-	Text = "Auto Musician",
-	Default = false,
-	Tooltip = func6("Auto plays the musician's metromone tool"),
-	Callback = function(value)
-		list1.toggleAutoFife(value)
-	end,
-})
 
 local obj130
 obj130 = tbl2.LocalPlayer:AddGroupbox({ Side = "Left", Name = "Main Features", IconName = "user", Description = "Speed/jump" })
@@ -13033,18 +12866,6 @@ local obj147
 obj147 = tbl2.Auto:AddGroupbox({ Side = "Left", Name = "Other Features", IconName = "settings", Description = "Display info" })
 local min5 = tbl2.Minor:AddGroupbox({ Side = "Left", Name = "Protection", IconName = "shield", Description = "Fall rescue" })
 
-min5:AddToggle("AutoEscapeToggle", {
-	Text = "Anti Tackle",
-	Default = false,
-	Callback = function(value)
-		if value then
-			list1.AutoEscape.enable()
-		else
-			list1.AutoEscape.disable()
-		end
-	end,
-})
-
 min5:AddToggle("FallProtectionToggle", {
 	Text = "Anti Fracture",
 	Default = false,
@@ -13865,6 +13686,7 @@ list1.AutoEscape.updateOffset = function()
 end
 
 list1.AutoEscape.start = function()
+	do return end
 	if list1.AutoEscape.active then
 		return
 	end
@@ -20007,10 +19829,11 @@ do
 	end
 
 	list1.updateHitHooks = function()
+	do return end
 		local headshotEnabled = list1.headshotEnabled or list1.removeBloodEnabled
 		local value312 = obj7
 		local weapons = obj7:FindFirstChild("Modules") and value312.Modules:FindFirstChild("Weapons")
-		local flag152 = type(hookfunction) == "function"
+		local flag152 = false
 
 		if headshotEnabled and not list1.hookInstalled then
 			if weapons then
@@ -20087,26 +19910,6 @@ do
 		task.wait(1)
 		list1.updateHitHooks()
 	end)
-
-	obj177:AddToggle("RemoveBloodToggle", {
-		Text = "Remove blood particles",
-		Default = false,
-		Tooltip = func6("Removes the zombie particle"),
-		Callback = function(removeBloodEnabled)
-			list1.removeBloodEnabled = removeBloodEnabled
-			list1.updateHitHooks()
-		end,
-	})
-
-	obj177:AddToggle("HeadshotToggle", {
-		Text = "Zombie Auto Headhit",
-		Default = false,
-		Tooltip = func6("Forces all melee/bayonet attacks to hit the head"),
-		Callback = function(headshotEnabled)
-			list1.headshotEnabled = headshotEnabled
-			list1.updateHitHooks()
-		end,
-	})
 
 	list1.zombieHitboxEnabled = false
 	list1.zombieHitboxSize = 10
@@ -20595,7 +20398,6 @@ obj182:AddLabel("Settings are locked.")
 
 
 lib:OnUnload(function()
-	getgenv().TokaiHubLoaded = nil
 
 	local function func123(connection6)
 		if connection6 and typeof(connection6) == "RBXScriptConnection" and connection6.Connected then
