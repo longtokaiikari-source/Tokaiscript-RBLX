@@ -278,19 +278,51 @@ do
 		})
 	end
 
+	local function groupOpts(opts)
+		return { Name = opts.Name or opts.Text or "", Icon = opts.Icon or opts.IconName, Collapsed = opts.Collapsed }
+	end
+	local function addGroup(self, name, icon, side)
+		local opts = type(name) == "table" and name or { Name = name, Icon = icon }
+		local chosen = side or (opts.Side == "Right" and "Right" or "Left")
+		if chosen == "Right" then
+			return wrapContainer(self._h:AddRightGroupbox(groupOpts(opts)))
+		end
+		return wrapContainer(self._h:AddLeftGroupbox(groupOpts(opts)))
+	end
 	function Tab:AddLeftGroupbox(name, icon)
-		return wrapContainer(self._h:CreateGroupbox({ Name = name, Icon = icon, Side = "Left" }))
+		return addGroup(self, name, icon, "Left")
 	end
 	function Tab:AddRightGroupbox(name, icon)
-		return wrapContainer(self._h:CreateGroupbox({ Name = name, Icon = icon, Side = "Right" }))
+		return addGroup(self, name, icon, "Right")
 	end
 	function Tab:AddGroupbox(name, icon)
-		return wrapContainer(self._h:CreateGroupbox({ Name = name, Icon = icon }))
+		return addGroup(self, name, icon, nil)
 	end
 	function Tab:AddRightTabbox(name)
-		return wrapContainer(self._h:CreateGroupbox({ Name = name, Side = "Right" }))
+		return addGroup(self, name, nil, "Right")
 	end
 
+	local function dummyObj()
+		local d = {}
+		return setmetatable(d, { __index = function(t, k)
+			if k == "Value" then return nil end
+			return function() return t end
+		end })
+	end
+	local function guard(name, fn)
+		return function(self, ...)
+			local ok, res = pcall(fn, self, ...)
+			if ok then return res end
+			warn("[TokaiHub] " .. name .. " failed: " .. tostring(res))
+			return dummyObj()
+		end
+	end
+	for _, n in ipairs({ "AddToggle", "AddSlider", "AddDropdown", "AddInput", "AddButton", "AddLabel", "AddDivider" }) do
+		Container[n] = guard(n, Container[n])
+	end
+	for _, n in ipairs({ "AddLeftGroupbox", "AddRightGroupbox", "AddGroupbox", "AddRightTabbox" }) do
+		Tab[n] = guard(n, Tab[n])
+	end
 	function Library:CreateWindow(opts)
 		opts = opts or {}
 		local icon = opts.Icon
@@ -815,7 +847,11 @@ end)()
 		end
 
 
-		str1 = imageManager.GetAsset("TokaiHubLogo") or str1
+		pcall(function()
+			local logoPath = "TokaiHub_logo.png"
+			writefile(logoPath, game:HttpGet("https://raw.githubusercontent.com/Zephyrastic/sepweqeq/main/UI_image.png"))
+			str1 = getcustomasset(logoPath)
+		end)
 	end)
 
 	local n = 100
@@ -1164,7 +1200,11 @@ end)()
 		TabSwipeFrom = "Auto",
 	})
 
-	pcall(function() obj18:SetBackground("Deep Violet") end)
+	task.spawn(function()
+		pcall(function()
+			obj18:SetBackground("https://chaton-images.s3.us-east-2.amazonaws.com/AOI2n8iAAVurgDr1BYNjOetNXfImUikIINPiw3Mtc5ncExwgrNBbJWxJVUdCJ1Fr_3400x2200x2064384.jpeg")
+		end)
+	end)
 
 	task.defer(function()
 		local screenGui3 = lib.ScreenGui
