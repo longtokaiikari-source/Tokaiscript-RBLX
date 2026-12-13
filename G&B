@@ -1673,9 +1673,6 @@ end)()
 			options.AutoRepairMode:SetValue(options.AutoRepairMode.Value)
 		end
 
-		if options.AuraMode then
-			options.AuraMode:SetValue(options.AuraMode.Value)
-		end
 	end
 
 	task.defer(function()
@@ -5355,17 +5352,6 @@ obj56:AddToggle("PvpPrediction", {
 	Callback = function(value)
 		if list8 and list8.togglePrediction then
 			list8.togglePrediction(value)
-		end
-	end,
-})
-
-obj56:AddToggle("PvpMeleeAura", {
-	Text = "Kill Aura (Melee)",
-	Default = false,
-	Tooltip = func6("Experience the thrill of the slaughter"),
-	Callback = function(value)
-		if list8 and list8.toggleMelee then
-			list8.toggleMelee(value)
 		end
 	end,
 })
@@ -11577,63 +11563,8 @@ do
 	local obj140 = tbl2.Main:AddGroupbox({ Side = "Right", Name = "Kill Aura", IconName = "circle-dot", Description = "Auto attack" })
 	local str8 = "Sapper"
 
-	obj140:AddDropdown("AuraMode", {
-		Values = { "Sapper", "Anti-Ban" },
-		Default = 1,
-		Multi = false,
-		Text = "Kill Aura Mode",
-		Tooltip = func6("Selects the Kill Aura mode"),
-		Callback = function(value)
-			str8 = value
-
-			if auraMasterEnabled then
-				if list1.auraEnabled then
-					list1.stopAura()
-				end
-
-				if list1.qingShuiAura and list1.qingShuiAura.enabled then
-					list1.stopQingShuiAura()
-				end
-
-				if str8 == "Sapper" then
-					list1.startAura()
-				elseif str8 == "Anti-Ban" then
-					list1.startQingShuiAura()
-				end
-			end
-		end,
-	})
-
 	obj140:AddDivider()
 
-	obj140:AddToggle("AuraToggle", {
-		Text = "Enable Kill Aura",
-		Default = false,
-		Tooltip = func6("Enable/disable Kill Aura (mode selected via dropdown)"),
-		Callback = function(value)
-			auraMasterEnabled = value
-
-			if list1.auraEnabled then
-				list1.stopAura()
-			end
-
-			if list1.qingShuiAura and list1.qingShuiAura.enabled then
-				list1.stopQingShuiAura()
-			end
-
-			if value then
-				if str8 == "Sapper" then
-					list1.startAura()
-				elseif str8 == "Anti-Ban" then
-					list1.startQingShuiAura()
-				end
-
-				list1.startIndicatorUpdater()
-			else
-				list1.stopIndicatorUpdater()
-			end
-		end,
-	})
 end
 
 local obj141 = tbl2.Main:AddGroupbox({ Side = "Left", Name = "Flight", IconName = "plane", Description = "Fly control" })
@@ -18879,6 +18810,7 @@ end
 list1.smartAuraThread = nil
 
 list1.startSmartAuraThread = function()
+	do return end
 	if list1.smartAuraThread then
 		return
 	end
@@ -18928,6 +18860,7 @@ list1.attackLoop = function()
 end
 
 list1.startAura = function()
+	do return end
 	if list1.auraEnabled then
 		return
 	end
@@ -19877,24 +19810,6 @@ do
 	local obj176 = obj174:AddTab("Settings")
 	local obj177 = obj174:AddTab("Effects")
 
-	obj175:AddToggle("AttackBarrelToggle", {
-		Text = "Attack Bombers",
-		Default = false,
-		Tooltip = func6("When enabled, Kill Aura will attack bombers"),
-		Callback = function(attackBarrelEnabled)
-			list1.attackBarrelEnabled = attackBarrelEnabled
-		end,
-	})
-
-	obj175:AddToggle("AttackDraculaToggle", {
-		Text = "Attack Dracula",
-		Default = false,
-		Tooltip = func6("When enabled, Kill Aura will also attack the Dracula boss"),
-		Callback = function(attackDraculaEnabled)
-			list1.attackDraculaEnabled = attackDraculaEnabled
-		end,
-	})
-
 	obj175:AddToggle("SkipSpawningToggle", {
 		Text = "Skip Spawning Zombies",
 		Default = true,
@@ -19918,82 +19833,12 @@ do
 		end,
 	})
 
-	obj175:AddToggle("SmartAuraToggle", {
-		Text = "Smart Aura (Damage Detection)",
-		Default = false,
-		Tooltip = func6("Auto-disable aura if zombie not killed within 2s."),
-		Callback = function(enabled)
-			list1.smartAura.enabled = enabled
-
-			if enabled then
-				list1.startSmartAuraThread()
-			else
-				list1.stopSmartAuraThread()
-
-				if list1.smartAura.auraClosed then
-					list1.smartAura.auraClosed = false
-					list1.smartAura.probeMode = false
-
-					if not list1.auraEnabled then
-						list1.startAura()
-					end
-				end
-			end
-		end,
-	})
-
 	obj175:AddToggle("AutoEquipToggle", {
 		Text = "Auto Equip Weapon",
 		Default = false,
 		Tooltip = func6("Automatically equips the weapon within the configured range"),
 		Callback = function(autoEquipWeaponEnabled)
 			list1.autoEquipWeaponEnabled = autoEquipWeaponEnabled
-		end,
-	})
-
-	obj176:AddSlider("AuraRange", {
-		Text = "Attack Range",
-		Default = 35,
-		Min = 10,
-		Max = 35,
-		Rounding = 0,
-		Suffix = " studs",
-		Callback = function(value)
-			local displayRange = floor(value * 0.5 + 0.5)
-
-			if displayRange < 10 then
-				displayRange = 10
-			end
-
-			if displayRange > 35 then
-				displayRange = 35
-			end
-
-			list1.displayRange = displayRange
-		end,
-	})
-
-	obj176:AddSlider("AuraAngle", {
-		Text = "Attack Angle",
-		Default = 180,
-		Min = 50,
-		Max = 360,
-		Rounding = 0,
-		Suffix = "°",
-		Callback = function(attackAngle)
-			list1.attackAngle = attackAngle
-		end,
-	})
-
-	obj176:AddSlider("AuraCount", {
-		Text = "Attack Count",
-		Default = 2,
-		Min = 1,
-		Max = 5,
-		Rounding = 0,
-		Suffix = " hits",
-		Callback = function(attackCount)
-			list1.attackCount = attackCount
 		end,
 	})
 
@@ -20607,6 +20452,7 @@ do
 	list1.qingShuiAura.lastAttackTime = {}
 
 	list1.startQingShuiAura = function()
+	do return end
 		if list1.qingShuiAura.thread then
 			return
 		end
