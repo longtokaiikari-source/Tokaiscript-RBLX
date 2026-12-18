@@ -636,6 +636,24 @@ function COST.skinCopy()
     Window:CopyToClipboard(text, "danh sách vật phẩm")
 end
 
+-- Names the server refused, with the limited items among them marked.
+function COST.refusedText(names)
+    local limited = {}
+    for _, n in ipairs(names) do
+        for _, ev in ipairs(COST.event) do
+            if ev.name == n then
+                table.insert(limited, n)
+                break
+            end
+        end
+    end
+    local text = table.concat(names, ", ")
+    if #limited > 0 then
+        text = text .. " | trong đó vật phẩm giới hạn: " .. table.concat(limited, ", ")
+    end
+    return text
+end
+
 -- Phone area select: two taps give two corners of a screen rectangle.
 local TAP = { areaFirst = nil }
 
@@ -911,6 +929,7 @@ local function pasteNow()
         local okFlags = {}
         local doneJobs = {}
         local failed = 0
+        local refused = {}
         local inFlight = 0
         for i, job in ipairs(jobs) do
             while inFlight >= speed do
@@ -931,12 +950,16 @@ local function pasteNow()
                     table.insert(doneJobs, job)
                 else
                     failed += 1
+                    table.insert(refused, job.name)
                 end
                 inFlight -= 1
             end)
         end
         while inFlight > 0 do
             task.wait()
+        end
+        if #refused > 0 then
+            print("[Graphyte] dán: server không đặt được " .. #refused .. " máy: " .. COST.refusedText(refused))
         end
         if #doneJobs > 0 then
             pushUndo({ kind = "paste", items = doneJobs })
@@ -1508,6 +1531,45 @@ function REC.done()
         print("[Graphyte] đã lưu build '" .. name .. "': " .. #data.items .. " máy, " .. #data.links .. " dây/ống, tối đa " .. COST.fmtMoney(COST.costOf(data.items)) .. " tiền -> " .. (saved and path or "không ghi được file"))
         notify("đã lưu build " .. name .. " (" .. #data.items .. " máy, " .. #data.links .. " dây/ống)", saved and "Success" or "Warning")
     end)
+end
+
+-- Preview and test placement of a listed item. The preview uses the clipboard, so it replaces the clipboard.
+function COST.nameFromOption(value)
+    return string.match(value, "^(%S+)")
+end
+
+function COST.previewFrom(drop)
+    if gone then
+        return
+    end
+    local value = drop.Get()
+    if value == nil then
+        notify("chọn một vật phẩm trước", "Warning")
+        return
+    end
+    local name = COST.nameFromOption(value)
+    local cat, def = findDefByName(name)
+    if not def then
+        notify("không tìm thấy model của " .. tostring(name), "Error")
+        return
+    end
+    clip = { items = { { cat = cat, name = def.Name, rel = { CFrame.new():GetComponents() } } }, links = {} }
+    enterPaste()
+    print("[Graphyte] xem trước " .. def.Name .. " (" .. cat .. "), giá " .. COST.fmtMoney(COST.priceOf(cat, def.Name)) .. " tiền")
+    notify("xem trước " .. def.Name .. ". clipboard đổi thành món này. di chuyển tới chỗ muốn đặt, rồi bấm Đặt để thử", "Success")
+end
+
+-- Places the previewed item through the normal paste: money check, auto buy switch, refusals reported in the console.
+function COST.testPlace()
+    if gone then
+        return
+    end
+    if not (pasting and clip) then
+        notify("bấm Xem trước món đang chọn trước", "Warning")
+        return
+    end
+    print("[Graphyte] đặt để thử " .. clip.items[1].name .. ", tự mua: " .. (H.autoBuy.Value == true and "bật" or "tắt"))
+    pasteNow()
 end
 
 -- Hex helpers for the codes (builds and settings)
@@ -2304,9 +2366,12 @@ H.autoRejoinOn = gSafe:CreateToggle({ Name = "Tự vào lại khi lỗi", Curren
 H.gShop = H.tShop:CreateGroupbox({ Name = "Shop có hạn", Side = "Left" })
 H.labelShop = H.gShop:CreateLabel({ Text = "đang đọc...", Update = function() return COST.skin.status end, UpdateRate = 2 })
 H.gShop:CreateButton({ Name = "Chép danh sách (và in ra console)", Callback = COST.skinCopy })
+H.gShop:CreateButton({ Name = "Đặt để thử món đang xem trước", Callback = COST.testPlace })
+H.gShop:CreateButton({ Name = "Huỷ xem trước", Callback = exitPaste })
 COST.scanEvents()
 H.gLimited = H.tShop:CreateGroupbox({ Name = "Có hạn (đang bán)", Side = "Left" })
 H.dropLimited = H.gLimited:CreateDropdown({ Name = "Vật phẩm", Options = {}, Searchable = true, MaxRows = 8 })
+H.gLimited:CreateButton({ Name = "Xem trước món đang chọn", Callback = function() COST.previewFrom(H.dropLimited) end })
 H.gLimited:CreateLabel({
     Text = "chọn một vật phẩm để xem chi tiết",
     Update = function()
@@ -2316,6 +2381,7 @@ H.gLimited:CreateLabel({
 })
 H.gNormal = H.tShop:CreateGroupbox({ Name = "Thường", Side = "Right" })
 H.dropNormal = H.gNormal:CreateDropdown({ Name = "Vật phẩm", Options = {}, Searchable = true, MaxRows = 8 })
+H.gNormal:CreateButton({ Name = "Xem trước món đang chọn", Callback = function() COST.previewFrom(H.dropNormal) end })
 H.gNormal:CreateLabel({
     Text = "chọn một vật phẩm để xem chi tiết",
     Update = function()
@@ -2329,6 +2395,7 @@ for _, it in ipairs(COST.event) do
 end
 H.gEvent = H.tShop:CreateGroupbox({ Name = "Giới hạn (theo mô tả shop)", Side = "Right" })
 H.dropEvent = H.gEvent:CreateDropdown({ Name = "Vật phẩm", Options = COST.eventOpts, Searchable = true, MaxRows = 8 })
+H.gEvent:CreateButton({ Name = "Xem trước món đang chọn", Callback = function() COST.previewFrom(H.dropEvent) end })
 H.gEvent:CreateLabel({
     Text = "chọn một vật phẩm để xem chi tiết",
     Update = function()
