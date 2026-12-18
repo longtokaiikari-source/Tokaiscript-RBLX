@@ -12,7 +12,7 @@
 --   PlacementSystem.PipeBind    InvokeServer(pipeA, pipeB, nil), false = failed
 -- A machine is Workspace.Plots.<Category>.<model> with attribute "Name" = building def name.
 -- A link is an ObjectValue in <connector>.Power.Buffer or <pipe>.Pipe.PipeDecorations, named by the
---  point where the link sits. Two connectors that hold the same point are the two ends of one link.
+-- world point where the link sits. Two connectors that hold the same point are the two ends of one link.
 
 local LIB_URL = "https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/refs/heads/main/Source.luau"
 
@@ -470,6 +470,170 @@ function COST.labelText()
     local cost = COST.clipCost()
     local state = cost <= Money.Value and "đủ tiền" or "THIẾU tiền"
     return "dán tối đa " .. COST.fmtMoney(cost) .. " tiền | có " .. COST.fmtMoney(Money.Value) .. " | " .. state
+end
+
+-- Items. SkinSale is the shop the game keeps on the client. "Normal" is always on sale, "LimitedTime" is on
+-- sale only while the shop is open. The shop descriptions also mark limited items (April fools, events, no
+-- longer sold). This is a read-only list: the script buys nothing. Purchases go through the game's own
+-- PurchaseSkin and gamepasses use Robux.
+COST.skin = { limited = {}, normal = {}, status = "đang đọc..." }
+COST.skinKey = nil
+COST.skinTimer = 0
+COST.event = {}
+COST.EVENT_MARKS = { "fools item", "event item", "no longer" }
+
+function COST.skinRead(folder)
+    local out = {}
+    if not folder then
+        return out
+    end
+    for _, item in ipairs(folder:GetChildren()) do
+        local cat = item:FindFirstChild("Category")
+        local price = item:FindFirstChild("Price")
+        table.insert(out, {
+            name = item.Name,
+            cat = cat and tostring(cat.Value) or "?",
+            price = price and tonumber(price.Value) or 0,
+        })
+    end
+    table.sort(out, function(a, b)
+        return a.name < b.name
+    end)
+    return out
+end
+
+function COST.skinStatusText(ss)
+    if not ss then
+        return "không thấy shop skin trong game"
+    end
+    local open = ss:FindFirstChild("ShopOpen")
+    local state = (open and open.Value == true) and "đang mở" or "đang đóng"
+    local h = ss:FindFirstChild("HoursLeft")
+    local m = ss:FindFirstChild("MinsLeft")
+    local left = ""
+    if h and m then
+        left = " | còn " .. math.floor(h.Value) .. " giờ " .. math.floor(m.Value) .. " phút"
+    end
+    return "shop có hạn " .. state .. left
+end
+
+function COST.skinOpt(it)
+    return it.name .. " | " .. it.cat .. " | " .. COST.fmtMoney(it.price)
+end
+
+function COST.eventOpt(it)
+    return it.name .. " | " .. it.cat .. " | " .. COST.fmtMoney(it.price) .. " | " .. it.mark
+end
+
+-- The detail line for the item picked in a dropdown.
+function COST.skinDetail(list, value)
+    if value == nil then
+        return "chọn một vật phẩm để xem chi tiết"
+    end
+    for _, it in ipairs(list) do
+        if COST.skinOpt(it) == value then
+            return "chi tiết: " .. it.name .. ", loại " .. it.cat .. ", giá " .. COST.fmtMoney(it.price) .. " tiền"
+        end
+    end
+    return "chọn một vật phẩm để xem chi tiết"
+end
+
+function COST.eventDetail(value)
+    if value == nil then
+        return "chọn một vật phẩm để xem chi tiết"
+    end
+    for _, it in ipairs(COST.event) do
+        if COST.eventOpt(it) == value then
+            return "chi tiết: " .. it.name .. ", loại " .. it.cat .. ", giá " .. COST.fmtMoney(it.price) .. " tiền, mô tả shop ghi: " .. it.mark
+        end
+    end
+    return "chọn một vật phẩm để xem chi tiết"
+end
+
+-- Re-reads the shop every two seconds and refreshes the dropdowns only when the lists change.
+function COST.skinTick(dt)
+    if gone then
+        return
+    end
+    COST.skinTimer += dt
+    if COST.skinTimer < 2 then
+        return
+    end
+    COST.skinTimer = 0
+    local ss = RS:FindFirstChild("SkinSale")
+    COST.skin.limited = COST.skinRead(ss and ss:FindFirstChild("LimitedTime"))
+    COST.skin.normal = COST.skinRead(ss and ss:FindFirstChild("Normal"))
+    COST.skin.status = COST.skinStatusText(ss)
+    local limOpts, norOpts = {}, {}
+    for _, it in ipairs(COST.skin.limited) do
+        table.insert(limOpts, COST.skinOpt(it))
+    end
+    for _, it in ipairs(COST.skin.normal) do
+        table.insert(norOpts, COST.skinOpt(it))
+    end
+    local key = table.concat(limOpts, "\n") .. "#" .. table.concat(norOpts, "\n")
+    if key ~= COST.skinKey then
+        COST.skinKey = key
+        if H.dropLimited then
+            H.dropLimited.Refresh(limOpts, true, true)
+        end
+        if H.dropNormal then
+            H.dropNormal.Refresh(norOpts, true, true)
+        end
+    end
+end
+
+-- Limited items from the shop descriptions. Read once, when the Vật phẩm tab is built.
+function COST.scanEvents()
+    local list = {}
+    for _, folder in ipairs(Buildings:GetChildren()) do
+        for _, def in ipairs(folder:GetChildren()) do
+            local shop = def:FindFirstChild("Shop")
+            if shop and shop:IsA("ModuleScript") then
+                local ok, data = pcall(require, shop)
+                if ok and typeof(data) == "table" and typeof(data.description) == "string" then
+                    local text = string.lower(data.description)
+                    for _, mark in ipairs(COST.EVENT_MARKS) do
+                        if string.find(text, mark, 1, true) then
+                            table.insert(list, {
+                                name = def.Name,
+                                cat = folder.Name,
+                                price = tonumber(data.price) or 0,
+                                mark = mark,
+                            })
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+    table.sort(list, function(a, b)
+        return a.name < b.name
+    end)
+    COST.event = list
+end
+
+-- Copies the whole list to the clipboard and prints it to the console.
+function COST.skinCopy()
+    if gone then
+        return
+    end
+    local lines = { COST.skin.status, "[có hạn]" }
+    for _, it in ipairs(COST.skin.limited) do
+        table.insert(lines, COST.skinOpt(it))
+    end
+    table.insert(lines, "[thường]")
+    for _, it in ipairs(COST.skin.normal) do
+        table.insert(lines, COST.skinOpt(it))
+    end
+    table.insert(lines, "[vật phẩm giới hạn, theo mô tả shop]")
+    for _, it in ipairs(COST.event) do
+        table.insert(lines, COST.eventOpt(it))
+    end
+    local text = table.concat(lines, "\n")
+    print("[Graphyte] danh sách vật phẩm:\n" .. text)
+    Window:CopyToClipboard(text, "danh sách vật phẩm")
 end
 
 -- Phone area select: two taps give two corners of a screen rectangle.
@@ -1931,6 +2095,7 @@ local tSelect = Main:CreateSubTab({ Name = "Chọn" })
 local tCopy = Main:CreateSubTab({ Name = "Sao chép" })
 local tEdit = Main:CreateSubTab({ Name = "Sửa" })
 local tLibrary = Main:CreateSubTab({ Name = "Thư viện" })
+H.tShop = Main:CreateSubTab({ Name = "Vật phẩm" })
 local tMove = Main:CreateSubTab({ Name = "Di chuyển" })
 local tMisc = Main:CreateSubTab({ Name = "Khác" })
 local tSettings = Main:CreateSubTab({ Name = "Cài đặt" })
@@ -1948,6 +2113,10 @@ gStart:CreateParagraph({
 gStart:CreateParagraph({
     Title = "Ghi build",
     Content = "Thư viện, mục Ghi build: bấm Bắt đầu ghi, tự xây trong game (đặt máy, nối dây ống), rồi bấm Xong. File build được lưu và dán lại được ở Thư viện.",
+})
+gStart:CreateParagraph({
+    Title = "Vật phẩm",
+    Content = "Tab Vật phẩm có ba danh sách: shop có hạn (đang bán, chỉ có khi shop mở), thường, và vật phẩm giới hạn theo mô tả shop như Cannon. Chỉ để xem và chép, không tự mua.",
 })
 local gStart2 = tGuide:CreateGroupbox({ Name = "Trên điện thoại", Side = "Right" })
 gStart2:CreateParagraph({
@@ -2130,6 +2299,43 @@ local gSafe = tMisc:CreateGroupbox({ Name = "An toàn", Side = "Right" })
 H.antiAfkOn = gSafe:CreateToggle({ Name = "Chống AFK", CurrentValue = true })
 H.anonymousOn = gSafe:CreateToggle({ Name = "Ẩn tiền trên thống kê", CurrentValue = false })
 H.autoRejoinOn = gSafe:CreateToggle({ Name = "Tự vào lại khi lỗi", CurrentValue = false })
+
+-- Vật phẩm: read-only lists. Nothing here buys anything.
+H.gShop = H.tShop:CreateGroupbox({ Name = "Shop có hạn", Side = "Left" })
+H.labelShop = H.gShop:CreateLabel({ Text = "đang đọc...", Update = function() return COST.skin.status end, UpdateRate = 2 })
+H.gShop:CreateButton({ Name = "Chép danh sách (và in ra console)", Callback = COST.skinCopy })
+COST.scanEvents()
+H.gLimited = H.tShop:CreateGroupbox({ Name = "Có hạn (đang bán)", Side = "Left" })
+H.dropLimited = H.gLimited:CreateDropdown({ Name = "Vật phẩm", Options = {}, Searchable = true, MaxRows = 8 })
+H.gLimited:CreateLabel({
+    Text = "chọn một vật phẩm để xem chi tiết",
+    Update = function()
+        return COST.skinDetail(COST.skin.limited, H.dropLimited.Get())
+    end,
+    UpdateRate = 1,
+})
+H.gNormal = H.tShop:CreateGroupbox({ Name = "Thường", Side = "Right" })
+H.dropNormal = H.gNormal:CreateDropdown({ Name = "Vật phẩm", Options = {}, Searchable = true, MaxRows = 8 })
+H.gNormal:CreateLabel({
+    Text = "chọn một vật phẩm để xem chi tiết",
+    Update = function()
+        return COST.skinDetail(COST.skin.normal, H.dropNormal.Get())
+    end,
+    UpdateRate = 1,
+})
+COST.eventOpts = {}
+for _, it in ipairs(COST.event) do
+    table.insert(COST.eventOpts, COST.eventOpt(it))
+end
+H.gEvent = H.tShop:CreateGroupbox({ Name = "Giới hạn (theo mô tả shop)", Side = "Right" })
+H.dropEvent = H.gEvent:CreateDropdown({ Name = "Vật phẩm", Options = COST.eventOpts, Searchable = true, MaxRows = 8 })
+H.gEvent:CreateLabel({
+    Text = "chọn một vật phẩm để xem chi tiết",
+    Update = function()
+        return COST.eventDetail(H.dropEvent.Get())
+    end,
+    UpdateRate = 1,
+})
 
 -- Cài đặt: Graphyte's own config, keys, look, stats, unload
 local gCfg = tSettings:CreateGroupbox({ Name = "Cấu hình Graphyte", Side = "Left" })
@@ -2343,6 +2549,10 @@ track(RunService.Heartbeat:Connect(function(dt)
             refreshNameTags()
         end
     end
+end))
+
+track(RunService.Heartbeat:Connect(function(dt)
+    COST.skinTick(dt)
 end))
 
 track(RunService.RenderStepped:Connect(function()
