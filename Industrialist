@@ -919,6 +919,7 @@ local function pasteNow()
     local doBuy = H.autoBuy.Value == true
     local doConnect = H.autoConnect.Value == true
     local links = clip.links or {}
+    print("[Graphyte] dán " .. #clip.items .. " máy, tự mua: " .. (doBuy and "bật" or "tắt") .. ", tiền " .. COST.fmtMoney(Money.Value) .. ", cần tối đa " .. COST.fmtMoney(COST.clipCost()))
     local jobs = {}
     for _, it in ipairs(clip.items) do
         table.insert(jobs, { cat = it.cat, name = it.name, cf = base * CFrame.new(table.unpack(it.rel)) })
@@ -2225,7 +2226,7 @@ gPaste:CreateButton({
     end,
 })
 H.keepPasting = gPaste:CreateToggle({ Name = "Dán liên tục", CurrentValue = false })
-H.autoBuy = gPaste:CreateToggle({ Name = "Tự mua máy còn thiếu", CurrentValue = false })
+H.autoBuy = gPaste:CreateToggle({ Name = "Tự mua máy còn thiếu", CurrentValue = true })
 H.autoConnect = gPaste:CreateToggle({ Name = "Tự nối dây và ống", CurrentValue = true })
 H.placeSpeed = gPaste:CreateSlider({ Name = "Tốc độ đặt", Range = { 1, 32 }, Increment = 1, CurrentValue = 8 })
 H.gridSnap = gPaste:CreateSlider({ Name = "Lưới (studs)", Range = { 1, 8 }, Increment = 1, CurrentValue = 4 })
@@ -2701,6 +2702,17 @@ track(UIS.InputEnded:Connect(function(input)
     end
 end))
 
+-- The game's toasts carry the reason a placement was refused. Print them to the console.
+if PS:FindFirstChild("RemoteToast") then
+    track(PS.RemoteToast.OnClientEvent:Connect(function(msg)
+        print("[Graphyte] game: " .. tostring(msg))
+    end))
+end
+if PS:FindFirstChild("BindableToast") then
+    track(PS.BindableToast.Event:Connect(function(msg)
+        print("[Graphyte] game: " .. tostring(msg))
+    end))
+end
 track(UIS.TouchTapInWorld:Connect(onTap))
 
 -- When the hub closes, Graphyte undoes its own changes. The hub itself is not touched.
