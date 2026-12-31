@@ -1,0 +1,420 @@
+--[[
+    Zaibatsu hub v2
+    UI: HawkTokaiLib (Source.luau + addons/Config.luau)
+
+    CAR
+      Speed limit  clamps horizontal velocity of the vehicle you sit in.
+      Weight       scales BasePart density of that vehicle. RaycastCar reads
+                   AssemblyMass and follows it once it moves more than 5%.
+                   Minimum 0.95: RaycastCar refuses to drive a car below 0.9 of
+                   its expected mass (MASS_READY_SHARE), so lighter is not offered.
+      Vehicle      the model with a "Wheels" child, the same test RaycastCar uses.
+                   Bikes (RaycastBike) are not handled.
+
+    JOBS (protocol from Client/Shifts/ShiftController.lua)
+      Start        Shifts.Start { WorkplaceId } on channel "Shifts".
+      State        the server pushes the shift state; OnShift is the source of truth.
+      Results      the shift has ended. The game sends Collect once its results
+                   window closes. This script sends Collect 1.5s after Results,
+                   the same delay the game waits before it shows the window.
+      ClockOut     sent by the "Clock out after" timer, and when auto work is
+                   turned off during a shift.
+      Refusals     OnShift -> already clocked in, wait for Results.
+                   Tired -> cooldown 120s. Anything else -> cooldown 30s.
+
+    NOT AUTOMATED
+      Shift tasks (ClothesFolded, FloorMopped, ...) are server-side events and no
+      client message completes them. Pay depends on what the server counted.
+      Server validation of Start, Collect and ClockOut is not in the dump.
+]]
+
+local BASE = "https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/refs/heads/main/"
+local Library = loadstring(game:HttpGet(BASE .. "Source.luau"))()
+local Config = loadstring(game:HttpGet(BASE .. "addons/Config.luau"))()(Library)
+
+local RS = game:GetService("ReplicatedStorage")
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local lp = Players.LocalPlayer
+
+local Net = require(RS.PlatformClient.Networking.ClientMessaging)
+local ShiftConst = require(RS.Shared.Shifts.ShiftConstants)
+local Workplaces = require(RS.Shared.Shifts.Workplaces)
+
+local Channel = Net.channel(ShiftConst.ChannelId)
+local MT = ShiftConst.MessageType
+local Refusal = ShiftConst.Refusal
+
+local WEIGHT_MIN, WEIGHT_MAX = 0.95, 4
+local COLLECT_DELAY = 1.5
+
+--------------------------------------------------------------------------------
+-- state
+--------------------------------------------------------------------------------
+
+local Car = {
+    speedOn = false,
+    speedCap = 200, -- studs/s, horizontal
+    weight = 1,     -- density multiplier, 1 = stock
+}
+
+local Work = {
+    on = false,
+    workplace = nil,
+    clockOutMin = 10, -- 0 = never clock out by timer
+}
+
+local Shift = {
+    onShift = false,
+    seenAt = 0,         -- os.clock() when onShift became true
+    clockingOut = false,
+    clockOutAt = 0,     -- os.clock() when ClockOut was last sent
+    collectAt = nil,    -- os.clock() when Collect is due after Results
+    cooldownUntil = 0,  -- os.clock() value
+}
+
+local origProps = setmetatable({}, { __mode = "k" }) -- part -> original PhysicalProperties
+local connections = {}
+local subs = {}
+local running = true
+local Status
+
+--------------------------------------------------------------------------------
+-- car
+--------------------------------------------------------------------------------
+
+local function currentSeat()
+    local char = lp.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    return hum and hum.SeatPart or nil
+end
+
+-- returns vehicle model (has a "Wheels" child, like RaycastCar expects) and the seat
+local function currentVehicle()
+    local seat = currentSeat()
+    if not seat then return nil, nil end
+    local m = seat:FindFirstAncestorOfClass("Model")
+    while m do
+        if m:FindFirstChild("Wheels") then
+            return m, seat
+        end
+        m = m:FindFirstAncestorOfClass("Model")
+    end
+    return nil, seat
+end
+
+local function setDensity(part, mult)
+    if not origProps[part] then
+        origProps[part] = part.CurrentPhysicalProperties
+    end
+    local o = origProps[part]
+    if mult == 1 then
+        part.CustomPhysicalProperties = o
+    else
+        part.CustomPhysicalProperties = PhysicalProperties.new(
+            o.Density * mult, o.Friction, o.Elasticity, o.FrictionWeight, o.ElasticityWeight
+        )
+    end
+end
+
+local function applyWeight(vehicle)
+    if not vehicle then return end
+    for _, p in vehicle:GetDescendants() do
+        if p:IsA("BasePart") then
+            setDensity(p, Car.weight)
+        end
+    end
+end
+
+local function restoreAll()
+    for part, o in pairs(origProps) do
+        if part.Parent then
+            pcall(function() part.CustomPhysicalProperties = o end)
+        end
+    end
+end
+
+local lastVehicle = nil
+table.insert(connections, RunService.Heartbeat:Connect(function()
+    local vehicle, seat = currentVehicle()
+
+    if vehicle ~= lastVehicle then
+        lastVehicle = vehicle
+        applyWeight(vehicle)
+    end
+
+    if not (Car.speedOn and vehicle and seat) then return end
+    local root = seat.AssemblyRootPart or seat
+    local v = root.AssemblyLinearVelocity
+    local mag = Vector3.new(v.X, 0, v.Z).Magnitude
+    if mag > Car.speedCap then
+        local k = Car.speedCap / mag
+        root.AssemblyLinearVelocity = Vector3.new(v.X * k, v.Y, v.Z * k)
+    end
+end))
+
+--------------------------------------------------------------------------------
+-- shifts: server state and results
+--------------------------------------------------------------------------------
+
+local function send(msgType, payload)
+    return pcall(function()
+        Channel:send(msgType, payload or {})
+    end)
+end
+
+local function markOnShift()
+    if not Shift.onShift then
+        Shift.seenAt = os.clock()
+    end
+    Shift.onShift = true
+end
+
+table.insert(subs, Channel:subscribe(MT.State, function(state)
+    if typeof(state) ~= "table" then return end
+    if state.OnShift == true then
+        markOnShift()
+        Shift.collectAt = nil -- a shift is running, results of an old one are moot
+    else
+        Shift.onShift = false
+        Shift.clockingOut = false
+    end
+end))
+
+table.insert(subs, Channel:subscribe(MT.Results, function()
+    Shift.onShift = false
+    Shift.clockingOut = false
+    if Work.on then
+        Shift.collectAt = os.clock() + COLLECT_DELAY
+    end
+end))
+
+local function workplaceOptions()
+    local ids = {}
+    for id in pairs(Workplaces.ById) do
+        table.insert(ids, id)
+    end
+    table.sort(ids)
+    return ids
+end
+
+local function setCooldown(seconds, text)
+    Shift.cooldownUntil = os.clock() + seconds
+    Status:Set(text)
+end
+
+local function fmtTime(seconds)
+    seconds = math.floor(seconds)
+    return ("%d:%02d"):format(seconds // 60, seconds % 60)
+end
+
+-- one pass of the auto work state machine, called once per second
+local function tick()
+    if not Work.on then
+        Status:Set(Shift.onShift and "Off (still on shift)" or "Idle")
+        return
+    end
+    if not Work.workplace then
+        Status:Set("Pick a workplace")
+        return
+    end
+
+    if Shift.onShift then
+        Shift.collectAt = nil
+        local elapsed = os.clock() - Shift.seenAt
+        local limit = Work.clockOutMin * 60
+        if Shift.clockingOut and os.clock() - Shift.clockOutAt > 30 then
+            Shift.clockingOut = false -- server ignored it, allow a retry
+        end
+        if not Shift.clockingOut and limit > 0 and elapsed >= limit then
+            Shift.clockingOut = true
+            Shift.clockOutAt = os.clock()
+            send(MT.ClockOut)
+        end
+        if Shift.clockingOut then
+            Status:Set("Clocking out")
+        else
+            Status:Set("On shift " .. fmtTime(elapsed))
+        end
+        return
+    end
+
+    if Shift.collectAt then
+        if os.clock() >= Shift.collectAt then
+            Shift.collectAt = nil
+            send(MT.Collect)
+            setCooldown(3, "Collected")
+        else
+            Status:Set("Shift ended, collecting")
+        end
+        return
+    end
+
+    if os.clock() < Shift.cooldownUntil then
+        return
+    end
+
+    Status:Set("Starting")
+    local called, ok, value = pcall(function()
+        return Channel:requestDataAsync(MT.Start, { WorkplaceId = Work.workplace }):await()
+    end)
+
+    if not Work.on then
+        -- toggled off while the request was in flight
+        if called and ok then send(MT.ClockOut) end
+        return
+    end
+
+    if not called then
+        setCooldown(30, "Channel error, retry 30s")
+    elseif ok then
+        markOnShift()
+        Shift.clockingOut = false
+        Status:Set("On shift 0:00")
+    elseif value == Refusal.OnShift then
+        markOnShift()
+        Status:Set("Already on shift")
+    elseif value == Refusal.Tired then
+        setCooldown(120, "Tired, retry in 2m")
+    else
+        setCooldown(30, "Refused: " .. tostring(value))
+    end
+end
+
+--------------------------------------------------------------------------------
+-- UI
+--------------------------------------------------------------------------------
+
+local Window = Library:CreateWindow({
+    Name = "Zaibatsu",
+    ToggleUIKeybind = "RightControl",
+    ConfigurationSaving = { FolderName = "ZaibatsuHub" },
+    ToggleButton = { Platform = "Both", Icon = "layout-grid" },
+})
+
+Window:OnUnload(function()
+    running = false
+    for _, c in ipairs(connections) do c:Disconnect() end
+    for _, s in ipairs(subs) do pcall(function() s:Disconnect() end) end
+    restoreAll()
+end)
+
+local ids = workplaceOptions()
+if #ids == 0 then ids = { "None" } end
+Work.workplace = ids[1] ~= "None" and ids[1] or nil
+
+-- Car tab
+local CarTab = Window:CreateTab({ Name = "Car", Icon = "car" })
+local CarBox = CarTab:CreateGroupbox({ Name = "Vehicle", Side = "Left" })
+
+CarBox:CreateStatus({
+    Name = "Speed",
+    Style = "Row",
+    UpdateRate = 0.5,
+    Update = function()
+        local vehicle, seat = currentVehicle()
+        if not seat then return "Not seated" end
+        if not vehicle then return "Not a car" end
+        local v = (seat.AssemblyRootPart or seat).AssemblyLinearVelocity
+        return ("%d sps"):format(math.floor(Vector3.new(v.X, 0, v.Z).Magnitude))
+    end,
+})
+
+CarBox:CreateToggle({
+    Name = "Speed limit",
+    Flag = "CarSpeedOn",
+    Callback = function(v)
+        Car.speedOn = v
+    end,
+})
+
+CarBox:CreateSlider({
+    Name = "Top speed",
+    Desc = "Horizontal studs per second",
+    Range = { 20, 400 },
+    Increment = 5,
+    Suffix = " sps",
+    CurrentValue = 200,
+    Flag = "CarSpeedCap",
+    Callback = function(v)
+        Car.speedCap = v
+    end,
+})
+
+CarBox:CreateSlider({
+    Name = "Weight",
+    Desc = "Density multiplier. Heavier = slower. Min 0.95",
+    Range = { WEIGHT_MIN, WEIGHT_MAX },
+    Increment = 0.05,
+    Suffix = "x",
+    CurrentValue = 1,
+    Flag = "CarWeight",
+    Callback = function(v)
+        Car.weight = v
+        applyWeight(currentVehicle())
+    end,
+})
+
+-- Jobs tab
+local JobsTab = Window:CreateTab({ Name = "Jobs", Icon = "briefcase" })
+local JobBox = JobsTab:CreateGroupbox({ Name = "Auto work", Side = "Left" })
+
+JobBox:CreateToggle({
+    Name = "Auto work",
+    Flag = "AutoWork",
+    Callback = function(v)
+        Work.on = v
+        if not v and Shift.onShift and not Shift.clockingOut then
+            Shift.clockingOut = true
+            Shift.clockOutAt = os.clock()
+            send(MT.ClockOut)
+        end
+    end,
+})
+
+JobBox:CreateDropdown({
+    Name = "Workplace",
+    Options = ids,
+    CurrentOption = { ids[1] },
+    Flag = "Workplace",
+    Callback = function(opts)
+        local pick = opts[1]
+        Work.workplace = pick ~= "None" and pick or nil
+    end,
+})
+
+JobBox:CreateSlider({
+    Name = "Clock out after",
+    Desc = "Minutes on shift before clocking out. 0 = never",
+    Range = { 0, 60 },
+    Increment = 1,
+    Suffix = " min",
+    CurrentValue = 10,
+    Flag = "ClockOutMin",
+    Callback = function(v)
+        Work.clockOutMin = v
+    end,
+})
+
+Status = JobBox:CreateStatus({
+    Name = "State",
+    Value = "Idle",
+    Style = "Row",
+    Pin = true,
+})
+
+-- Settings tab
+local SettingsTab = Window:CreateTab({ Name = "Settings", Icon = "settings" })
+SettingsTab:CreateConfigManager({ Side = "Left" })
+SettingsTab:CreateThemeManager({ Side = "Right" })
+
+-- loop starts after the UI exists; a failing tick never kills the loop
+task.spawn(function()
+    while running do
+        task.wait(1)
+        local ok, err = pcall(tick)
+        if not ok then
+            warn("[zaibatsu] " .. tostring(err))
+        end
+    end
+end)
