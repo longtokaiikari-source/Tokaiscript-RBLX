@@ -1,41 +1,50 @@
 --[[
-    Zaibatsu hub v7
+    Zaibatsu hub v8
     UI: HawkTokaiLib (Source.luau + addons/Config.luau)
 
     TRAVEL
-      Direct        CFrame the character to the target. The server reads the replicated position
-                    (ShiftController's NotWithManager check and the task prompt range both use it).
-                    If the character snaps back, the game's taxi request is used instead, when one
-                    exists for that destination.
-      Taxi          optional toggle. Same CharacterTeleportRequest the phone sends, with TeleportCost from
-                    TaxiCostConfig. Costs money.
+      Direct CFrame move to the target. No taxi. The server reads the replicated position
+      (ShiftController's NotWithManager check, and the prompt range for work tasks).
 
     SHIFT
       Start         Shifts.Start { WorkplaceId } on channel "Shifts".
       Results       Collect 1.5s after Results, as the game does after its results window.
-      Idle out      no task loaded for 60s while on shift -> ClockOut, so the shift collects.
+      Idle out      no task for 60s while on shift -> ClockOut, so the shift collects.
 
-    TASKS (Folding, Mopping, Ironing, Dress)
-      Each task is an ECS Interaction entity. Walk to its InteractionPoint, then insert Activated
-      { ControllingComponent } into the client world, the component InteractionSystem inserts when you
-      press E. The work system consumes it, calls Controller.Open(params), and the hook returns true
-      so the system sends Begin. After "Task time" seconds the hook calls params.OnDone with the
-      perfect arguments, which sends the Done message to the server.
-      Folding only when the stack is Messy, not Empty, and not held (ClothingStackConstants.Holder).
-      Restock is skipped: it needs the player to carry stock first.
+    SUPPLIES (the game requires these before a task opens)
+      Mop           Spill tasks need HeldMop (SpillConstants.HeldMop). The mop kit is a Giver
+                    (its prompt part path contains "mop"). Activate it, the same as ClientGiverSystem.
+      Stock         Restock needs CarriedStock (ClothingStackConstants.CarriedStock). Storage points
+                    (StoragePoint) are taken by SendChangeRequest(eid, cc, GiverConstants.TakeItem),
+                    which is what the storage dialog's "Take" button sends. Other givers are
+                    activated like ClientGiverSystem does.
+
+    TASKS
+      Each task is an ECS Interaction entity. Walk to its InteractionPoint, insert Activated
+      { ControllingComponent }, and the work system consumes it and calls Controller.Open(params).
+      The hook returns true so the system sends Begin, then after "Task time" seconds calls
+      params.OnDone with the perfect arguments, which sends Done / Restock / Nice to the server.
+        Folding   Messy, not Empty, not held            OnDone(Count * folds, false)
+        Restock   Empty and carrying stock              OnDone(ClothingStackConstants.Shirts, false)
+        Mopping   Dirt > 0 and holding a mop             OnDone(Remaining, false)
+        Ironing   IroningBoard                          OnDone(0)
+        Dress     Mannequin                             OnDone(0)
       Hang (BoothReturns) and Till (StaffStation) are not hooked.
 
     CAR
-      Boost         holds a key, raises horizontal speed along the direction of travel up to the cap.
-      Final drive   multiplies FDMult in every Shared/Vehicle/Tunes module. >1 accel, <1 top speed.
+      Boost         holds a key. A VectorForce is added to the vehicle's root, in the direction of
+                    travel, with force = AssemblyMass * Boost accel. It stops above Boost cap.
+                    The drive model uses forces too, so this adds to it.
+      Final drive   multiplies FDMult in every Shared/Vehicle/Tunes module (>1 accel, <1 top speed).
                     Applies to cars you enter after the change.
       Limiter       caps horizontal speed. Default off.
       Weight        density multiplier. Min 0.95.
-      The Car status line shows the vehicle it found, speed, and boost state.
+      The Car status line shows the vehicle found, speed, and boost state.
 
     NOT VERIFIED
-      Nothing here was run in Roblox. Each step prints to the console with a [zaibatsu] prefix.
-      The server's acceptance of Done without the minigame, and of direct CFrame moves, is unknown.
+      Nothing here was run in Roblox. Each step prints [zaibatsu] to the console.
+      Whether the server accepts Done without the minigame, and direct CFrame moves, is unknown.
+      Whether the client owns the vehicle's assembly (needed for the boost force) is unknown.
 ]]
 
 local BASE = "https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/refs/heads/main/"
@@ -59,13 +68,13 @@ end
 local Net = require(RS.PlatformClient.Networking.ClientMessaging)
 local ShiftConst = require(RS.Shared.Shifts.ShiftConstants)
 local Workplaces = require(RS.Shared.Shifts.Workplaces)
-local TaxiCost = require(RS.Shared.World.TaxiCostConfig)
-local PlaceMap = require(RS.Client.World.PlaceMapConfig)
-local CTC = require(RS.PlatformClient.Character.CharacterTeleportController)
 local CharacterController = require(RS.PlatformClient.Characters.CharacterController)
 local world = require(RS.PlatformClient.ECS.ClientWorld)
 local Components = require(RS.Shared.ECS.Components)
-local ClothingConst = require(RS.Shared.World.ClothingStack.ClothingStackConstants)
+local ClothingConst = safeRequire(RS.Shared.World.ClothingStack.ClothingStackConstants)
+local SpillConst = safeRequire(RS.Shared.World.Spill.SpillConstants)
+local GiverConst = safeRequire(RS.PlatformShared.World.Giver.GiverConstants)
+local ECSChange = safeRequire(RS.PlatformClient.ECS.ECSReplicationChangeController)
 
 local Channel = Net.channel(ShiftConst.ChannelId)
 local MT = ShiftConst.MessageType
@@ -95,7 +104,6 @@ local Car = {
 local Work = {
     on = false,
     workplace = nil,
-    useTaxi = false,
     clockOutMin = 0,
 }
 
@@ -116,6 +124,7 @@ local Auto = {
     tried = {},
     lastSeen = 0,
     lastTravel = 0,
+    supplyUntil = 0,
     idleOut = 60,
     note = "idle",
     current = "",
@@ -127,6 +136,7 @@ local origFDMult = setmetatable({}, { __mode = "k" })
 local hookedOpen = {}
 local connections = {}
 local subs = {}
+local boostObj = { attach = nil, force = nil, root = nil }
 local running = true
 local Status
 local boostHeld = false
@@ -152,7 +162,7 @@ local function errText(e)
     return tostring(e)
 end
 
--- Promise:await() has no timeout. This returns (ok, value) or (false, "timeout").
+-- Promise:await() has no timeout. Returns (ok, value), or (false, "timeout").
 local function awaitWithin(promise, seconds)
     local settled, ok, value = false, false, nil
     local okCall, err = pcall(function()
@@ -175,6 +185,15 @@ local function awaitWithin(promise, seconds)
     return ok, value
 end
 
+local function waitUntil(pred, seconds)
+    local deadline = os.clock() + seconds
+    while running and os.clock() < deadline do
+        if pred() then return true end
+        task.wait(0.5)
+    end
+    return pred() and true or false
+end
+
 local function cooldown(seconds, text)
     Shift.cooldownUntil = os.clock() + seconds
     log("cooldown", seconds, text)
@@ -190,11 +209,28 @@ local function getHRP()
     return char and char:FindFirstChild("HumanoidRootPart")
 end
 
+local function activate(eid, cc)
+    return (pcall(function()
+        world:insert(eid, Components.Activated({ ControllingComponent = cc }))
+    end))
+end
+
+local function heldMop()
+    if not SpillConst then return false end
+    local ok, v = pcall(SpillConst.HeldMop, lp.Character)
+    return ok and v ~= nil
+end
+
+local function carriedStock()
+    if not ClothingConst then return false end
+    local ok, v = pcall(ClothingConst.CarriedStock, lp.Character)
+    return ok and v ~= nil
+end
+
 --------------------------------------------------------------------------------
--- travel
+-- travel: direct CFrame move
 --------------------------------------------------------------------------------
 
--- CFrame move. true if the character is still near the target after a short wait.
 local function teleportDirect(pos)
     local hrp = getHRP()
     if not hrp then
@@ -207,36 +243,6 @@ local function teleportDirect(pos)
         return true
     end
     return false, "snapped back"
-end
-
--- the game's taxi request (JobsApp.lua wayThere payload)
-local function teleportTaxi(destId, kind, pos)
-    local cost = TaxiCost.CalculateCost(lp:DistanceFromCharacter(pos))
-    local ok, value = awaitWithin(CTC.CharacterTeleportRequest({
-        DestinationId = destId,
-        TeleportKind = kind,
-        TeleportCost = cost,
-    }), 15)
-    if ok then
-        task.wait(1.5)
-        return true
-    end
-    return false, errText(value)
-end
-
-local function travel(pos, taxiDest, taxiKind)
-    if Work.useTaxi and taxiDest then
-        return teleportTaxi(taxiDest, taxiKind or "Taxi", pos)
-    end
-    local ok, reason = teleportDirect(pos)
-    if ok then
-        return true
-    end
-    log("direct teleport failed:", reason)
-    if taxiDest then
-        return teleportTaxi(taxiDest, taxiKind or "Taxi", pos)
-    end
-    return false, reason
 end
 
 local function placeMarkerPosition(placeId)
@@ -256,7 +262,7 @@ local function travelToManager(wp)
     if lp:DistanceFromCharacter(pos) <= MANAGER_RANGE then
         return true
     end
-    return travel(pos + Vector3.new(0, 0, 3), wp.ManagerDestination, "Taxi")
+    return teleportDirect(pos + Vector3.new(0, 0, 3))
 end
 
 local function travelToWorkplace(wp)
@@ -267,22 +273,11 @@ local function travelToWorkplace(wp)
     if lp:DistanceFromCharacter(pos) <= WORK_RANGE then
         return true
     end
-    local dest = PlaceMap[wp.PlaceId]
-    return travel(pos, dest and dest.TeleportDestination, dest and dest.TeleportKind)
-end
-
-local function failTravel(reason)
-    if reason:find("InsufficientFunds", 1, true) then
-        cooldown(120, "Not enough money for taxi")
-    elseif reason:find("PlayerSitting", 1, true) then
-        cooldown(15, "Get out of the vehicle first")
-    else
-        cooldown(30, "Travel failed: " .. reason)
-    end
+    return teleportDirect(pos)
 end
 
 --------------------------------------------------------------------------------
--- tasks: hook the work controllers' Open, then call OnDone ourselves
+-- tasks: hooks on the work controllers' Open
 --------------------------------------------------------------------------------
 
 local Controllers = {
@@ -291,6 +286,12 @@ local Controllers = {
         args = function(p)
             local folds = p.Garment and #p.Garment.Folds or 1
             return (p.Count or ClothingConst.Shirts) * folds, false
+        end,
+    },
+    {
+        mod = safeRequire(RS.Client.World.ClothingStack.RestockController),
+        args = function()
+            return ClothingConst.Shirts, false
         end,
     },
     {
@@ -351,51 +352,91 @@ for _, entry in ipairs(Controllers) do
     installHook(entry)
 end
 
-local TASKS = {}
-local function addTask(name, compName)
-    local c = Components[compName]
-    if c then
-        table.insert(TASKS, { name = name, comp = c })
-    else
-        warn("[zaibatsu] no component " .. compName)
+local function findInteractions(comp)
+    local out = {}
+    if not (comp and Components.Interaction) then return out end
+    local hrp = getHRP()
+    for eid, interaction in world:query(Components.Interaction, comp) do
+        local part = interaction.InteractionPoint
+        if interaction.Active and typeof(part) == "Instance" and part:IsA("BasePart")
+            and interaction.ControllingComponent then
+            table.insert(out, {
+                eid = eid,
+                part = part,
+                cc = interaction.ControllingComponent,
+                dist = hrp and (part.Position - hrp.Position).Magnitude or 0,
+            })
+        end
     end
-end
-addTask("Folding", "ClothingStack")
-addTask("Mopping", "Spill")
-addTask("Ironing", "IroningBoard")
-addTask("Dress", "Mannequin")
-
-local function taskAllowed(kind, eid)
-    if kind.name == "Folding" then
-        local stack = world:get(eid, Components.ClothingStack)
-        if not stack then return false end
-        if stack.Empty then return false end
-        if not stack.Messy then return false end
-        if ClothingConst.Holder(stack, workspace:GetServerTimeNow()) ~= nil then return false end
-    end
-    return true
+    table.sort(out, function(a, b) return a.dist < b.dist end)
+    return out
 end
 
-local function findTargets(hrp)
+local function hasDirtySpill()
+    if not Components.Spill then return false end
+    for _, spill in world:query(Components.Spill) do
+        if (spill.Dirt or 0) > 0 then return true end
+    end
+    return false
+end
+
+local function hasEmptyStack()
+    if not Components.ClothingStack then return false end
+    for _, stack in world:query(Components.ClothingStack) do
+        if stack.Empty then return true end
+    end
+    return false
+end
+
+-- each entry: the component that marks the task, and a check returning its name or nil
+local TASKS = {
+    {
+        comp = Components.ClothingStack,
+        check = function(eid)
+            local stack = world:get(eid, Components.ClothingStack)
+            if not stack then return nil end
+            if stack.Empty then
+                return carriedStock() and "Restock" or nil
+            end
+            if not stack.Messy then return nil end
+            if ClothingConst and ClothingConst.Holder(stack, workspace:GetServerTimeNow()) ~= nil then
+                return nil
+            end
+            return "Folding"
+        end,
+    },
+    {
+        comp = Components.Spill,
+        check = function(eid)
+            local spill = world:get(eid, Components.Spill)
+            if not spill or (spill.Dirt or 0) <= 0 then return nil end
+            if spill.MopperUserId ~= nil then return nil end
+            return heldMop() and "Mopping" or nil
+        end,
+    },
+    {
+        comp = Components.IroningBoard,
+        check = function() return "Ironing" end,
+    },
+    {
+        comp = Components.Mannequin,
+        check = function() return "Dress" end,
+    },
+}
+
+local function findTargets()
     local out, seen = {}, {}
-    if not (Components.Interaction and Components.Activated) then
-        return out
-    end
     for _, kind in ipairs(TASKS) do
-        for eid, interaction in world:query(Components.Interaction, kind.comp) do
-            local part = interaction.InteractionPoint
-            if not seen[eid] and not Auto.tried[eid] and interaction.Active
-                and typeof(part) == "Instance" and part:IsA("BasePart")
-                and interaction.ControllingComponent and taskAllowed(kind, eid) then
-                seen[eid] = true
-                local dist = hrp and (part.Position - hrp.Position).Magnitude or 0
-                table.insert(out, {
-                    eid = eid,
-                    part = part,
-                    cc = interaction.ControllingComponent,
-                    name = kind.name,
-                    dist = dist,
-                })
+        if kind.comp then
+            for _, t in ipairs(findInteractions(kind.comp)) do
+                if not seen[t.eid] and not Auto.tried[t.eid] then
+                    local name = kind.check(t.eid)
+                    if name then
+                        seen[t.eid] = true
+                        t.name = name
+                        table.insert(out, t)
+                    end
+                end
             end
         end
     end
@@ -405,7 +446,7 @@ end
 
 local function runTask(t)
     Auto.note = t.name .. ": walking"
-    local ok, reason = travel(t.part.Position, nil, nil)
+    local ok, reason = teleportDirect(t.part.Position)
     Auto.tried[t.eid] = true
     if not ok then
         Auto.note = t.name .. ": walk failed (" .. tostring(reason) .. ")"
@@ -413,23 +454,18 @@ local function runTask(t)
     end
     task.wait(0.5)
 
-    local inserted = pcall(function()
-        world:insert(t.eid, Components.Activated({ ControllingComponent = t.cc }))
-    end)
-    if not inserted then
+    if not activate(t.eid, t.cc) then
         Auto.note = t.name .. ": insert failed"
         return
     end
-
     Auto.note = t.name .. ": activated"
-    local deadline = os.clock() + 12
-    repeat
-        task.wait(0.5)
-    until not running or not Auto.tasks or os.clock() > deadline or world:get(t.eid, Components.Activated) == nil
 
-    if world:get(t.eid, Components.Activated) ~= nil then
+    local consumed = waitUntil(function()
+        return world:get(t.eid, Components.Activated) == nil
+    end, 12)
+    if not consumed then
         Auto.note = t.name .. ": not picked up"
-        log("not picked up", t.name, t.eid)
+        log("not picked up", t.name)
         return
     end
 
@@ -440,45 +476,115 @@ local function runTask(t)
     Auto.note = t.name .. ": finished"
 end
 
+-- mop kit and stock come from givers and storage points, taken once each cycle
+local function acquireMop()
+    if os.clock() < Auto.supplyUntil then return false end
+    for _, t in ipairs(findInteractions(Components.Giver)) do
+        if string.find(string.lower(t.part:GetFullName()), "mop", 1, true) then
+            Auto.note = "getting mop"
+            local ok = teleportDirect(t.part.Position)
+            if ok then
+                activate(t.eid, t.cc)
+                if waitUntil(heldMop, 10) then
+                    log("mop taken")
+                    return true
+                end
+            end
+            break
+        end
+    end
+    Auto.supplyUntil = os.clock() + 30
+    log("mop not taken")
+    return false
+end
+
+local function acquireStock()
+    if os.clock() < Auto.supplyUntil then return false end
+    Auto.note = "getting stock"
+
+    for _, t in ipairs(findInteractions(Components.StoragePoint)) do
+        local ok = teleportDirect(t.part.Position)
+        if ok and ECSChange and GiverConst then
+            pcall(function()
+                ECSChange.SendChangeRequest(t.eid, t.cc, GiverConst.MessageType.TakeItem)
+            end)
+            if waitUntil(carriedStock, 10) then
+                log("stock taken from storage")
+                return true
+            end
+        end
+        break
+    end
+
+    for _, t in ipairs(findInteractions(Components.Giver)) do
+        if not string.find(string.lower(t.part:GetFullName()), "mop", 1, true) then
+            local ok = teleportDirect(t.part.Position)
+            if ok then
+                activate(t.eid, t.cc)
+                if waitUntil(carriedStock, 10) then
+                    log("stock taken from box")
+                    return true
+                end
+            end
+            break
+        end
+    end
+
+    Auto.supplyUntil = os.clock() + 30
+    log("stock not taken")
+    return false
+end
+
+local function runCycle()
+    local targets = findTargets()
+    if #targets > 0 then
+        Auto.lastSeen = os.clock()
+        log(("found %d task(s)"):format(#targets))
+        for i, t in ipairs(targets) do
+            if not (running and Auto.tasks and Work.on and Shift.onShift) then break end
+            Auto.current = ("%d/%d"):format(i, #targets)
+            local okRun, err = pcall(runTask, t)
+            if not okRun then
+                warn("[zaibatsu] runTask: " .. tostring(err))
+            end
+        end
+        Auto.current = ""
+        return
+    end
+
+    Auto.current = ""
+    if hasDirtySpill() and not heldMop() then
+        acquireMop()
+    elseif hasEmptyStack() and not carriedStock() then
+        acquireStock()
+    else
+        Auto.note = "no task loaded"
+        local wp = Work.workplace and Workplaces.ById[Work.workplace]
+        if wp and os.clock() - Auto.lastTravel > 20 then
+            Auto.lastTravel = os.clock()
+            local okT, okPos = pcall(travelToWorkplace, wp)
+            if not okT or okPos == false then
+                log("reload travel failed")
+            end
+        end
+    end
+
+    if os.clock() - Auto.lastSeen > Auto.idleOut and not Shift.clockingOut then
+        Auto.note = "no tasks for 60s, clocking out"
+        log(Auto.note)
+        Shift.clockingOut = true
+        Shift.clockOutAt = os.clock()
+        send(MT.ClockOut)
+    end
+end
+
 task.spawn(function()
     while running do
         task.wait(1)
         if Auto.tasks and Work.on and Shift.onShift then
-            local ok, targets = pcall(findTargets, getHRP())
+            local ok, err = pcall(runCycle)
             if not ok then
-                warn("[zaibatsu] findTargets: " .. tostring(targets))
-                targets = {}
-            end
-
-            if #targets > 0 then
-                Auto.lastSeen = os.clock()
-                log(("found %d task(s)"):format(#targets))
-                for i, t in ipairs(targets) do
-                    if not (running and Auto.tasks and Work.on and Shift.onShift) then break end
-                    Auto.current = ("%d/%d"):format(i, #targets)
-                    local okRun, err = pcall(runTask, t)
-                    if not okRun then
-                        warn("[zaibatsu] runTask: " .. tostring(err))
-                    end
-                end
-                Auto.current = ""
-            else
-                Auto.note = "no task loaded"
-                local wp = Work.workplace and Workplaces.ById[Work.workplace]
-                if wp and os.clock() - Auto.lastTravel > 20 then
-                    Auto.lastTravel = os.clock()
-                    local okT, errT = pcall(travelToWorkplace, wp)
-                    if not okT or errT == false then
-                        log("reload travel:", tostring(errT))
-                    end
-                end
-                if os.clock() - Auto.lastSeen > Auto.idleOut and not Shift.clockingOut then
-                    Auto.note = "no tasks for 60s, clocking out"
-                    log(Auto.note)
-                    Shift.clockingOut = true
-                    Shift.clockOutAt = os.clock()
-                    send(MT.ClockOut)
-                end
+                warn("[zaibatsu] cycle: " .. tostring(err))
             end
         end
     end
@@ -560,6 +666,48 @@ local function restoreWeight()
     end
 end
 
+local function destroyBoost()
+    if boostObj.force then pcall(function() boostObj.force:Destroy() end) end
+    if boostObj.attach then pcall(function() boostObj.attach:Destroy() end) end
+    boostObj.force, boostObj.attach, boostObj.root = nil, nil, nil
+end
+
+local function ensureBoost(root)
+    if boostObj.root == root and boostObj.force and boostObj.force.Parent then
+        return boostObj.force
+    end
+    destroyBoost()
+    local attach = Instance.new("Attachment")
+    attach.Name = "ZaibatsuBoostAttach"
+    attach.Parent = root
+    local force = Instance.new("VectorForce")
+    force.Name = "ZaibatsuBoost"
+    force.Attachment0 = attach
+    force.RelativeTo = Enum.ActuatorRelativeTo.World
+    force.ApplyAtCenterOfMass = true
+    force.Force = Vector3.zero
+    force.Parent = root
+    boostObj.attach, boostObj.force, boostObj.root = attach, force, root
+    return force
+end
+
+local function boostForce(seat, root)
+    if not (Car.boostOn and boostHeld) then
+        return Vector3.zero
+    end
+    local v = root.AssemblyLinearVelocity
+    local h = Vector3.new(v.X, 0, v.Z)
+    if h.Magnitude >= Car.boostCap then
+        return Vector3.zero
+    end
+    local look = seat.CFrame.LookVector
+    local dir = h.Magnitude > 3 and h.Unit or Vector3.new(look.X, 0, look.Z)
+    if dir.Magnitude < 0.01 then
+        return Vector3.zero
+    end
+    return dir.Unit * (root.AssemblyMass * Car.boostAccel)
+end
+
 table.insert(connections, UserInputService.InputBegan:Connect(function(input, gp)
     if not gp and input.KeyCode == Car.boostKey then
         boostHeld = true
@@ -572,7 +720,7 @@ table.insert(connections, UserInputService.InputEnded:Connect(function(input)
 end))
 
 local lastVehicle = nil
-table.insert(connections, RunService.Heartbeat:Connect(function(dt)
+table.insert(connections, RunService.Heartbeat:Connect(function()
     local vehicle, seat = currentVehicle()
 
     if vehicle ~= lastVehicle then
@@ -583,23 +731,21 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
         applyWeight(vehicle)
     end
 
-    if not (vehicle and seat) then return end
-    local root = seat.AssemblyRootPart or seat
-    local v = root.AssemblyLinearVelocity
+    if not (vehicle and seat) then
+        if boostObj.force then destroyBoost() end
+        return
+    end
 
-    if Car.boostOn and boostHeld then
-        local h = Vector3.new(v.X, 0, v.Z)
-        local look = seat.CFrame.LookVector
-        local dir = h.Magnitude > 3 and h.Unit or Vector3.new(look.X, 0, look.Z)
-        if dir.Magnitude > 0.01 then
-            dir = dir.Unit
-            local speed = math.min(h.Magnitude + Car.boostAccel * dt, Car.boostCap)
-            root.AssemblyLinearVelocity = Vector3.new(dir.X * speed, v.Y, dir.Z * speed)
-            v = root.AssemblyLinearVelocity
-        end
+    local root = seat.AssemblyRootPart or seat
+    if Car.boostOn then
+        local force = ensureBoost(root)
+        force.Force = boostForce(seat, root)
+    elseif boostObj.force then
+        destroyBoost()
     end
 
     if Car.limitOn then
+        local v = root.AssemblyLinearVelocity
         local mag = Vector3.new(v.X, 0, v.Z).Magnitude
         if mag > Car.limitSpeed then
             local k = Car.limitSpeed / mag
@@ -671,7 +817,7 @@ local function tick()
                 Shift.atWork = true
                 log("at workplace")
             else
-                failTravel(reason)
+                cooldown(30, "Travel failed: " .. tostring(reason))
             end
             return
         end
@@ -714,7 +860,7 @@ local function tick()
     Status:Set("Going to manager")
     local ok, reason = travelToManager(wp)
     if not ok then
-        failTravel(reason)
+        cooldown(30, "Travel failed: " .. tostring(reason))
         return
     end
 
@@ -764,6 +910,7 @@ Window:OnUnload(function()
     for ctrl, orig in pairs(hookedOpen) do
         pcall(function() ctrl.Open = orig end)
     end
+    destroyBoost()
     restoreFinalDrive()
     restoreWeight()
 end)
@@ -823,6 +970,7 @@ CarBox:CreateDropdown({
 
 CarBox:CreateSlider({
     Name = "Boost accel",
+    Desc = "Studs per second squared",
     Range = { 20, 200 },
     Increment = 5,
     Suffix = " /s2",
@@ -909,16 +1057,6 @@ JobBox:CreateToggle({
             Shift.clockOutAt = os.clock()
             send(MT.ClockOut)
         end
-    end,
-})
-
-JobBox:CreateToggle({
-    Name = "Use taxi",
-    Desc = "Off = direct teleport (free). On = game taxi (costs money)",
-    Flag = "UseTaxi",
-    CurrentValue = false,
-    Callback = function(v)
-        Work.useTaxi = v
     end,
 })
 
