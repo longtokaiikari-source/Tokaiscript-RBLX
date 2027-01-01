@@ -1,35 +1,37 @@
 --[[
-    Zaibatsu hub v10
+    Zaibatsu hub v12
     UI: HawkTokaiLib (Source.luau + addons/Config.luau)
 
-    PRINCIPLE
-      Work where you stand. The script does not walk you to tasks, supplies, the till or the booth.
-      It acts only on interactions within RADIUS studs of your character.
-      Teleports happen in two places only:
-        1. to the shift manager, before Shifts.Start (the server refuses Start unless you are there)
-        2. to the door (telepad AffordableFashionStoreExterior), after a shift is collected
+    HOW A JOB RUNS (all verified against the dump)
+      1. Candidates: every interaction that is Active, whose check passes, and that is not on cooldown.
+         Priority: direct work, then pickups, then the till.
+      2. Teleport to the interaction's InteractionPoint, re-check it, insert Activated { ControllingComponent }.
+         ControllingComponent is the same id the prompt was created with (WorkTaskClient.Id = tostring(Component)).
+      3. The system consumes Activated (WorkTaskClient.Pressed), opens the controller, and the hook returns true,
+         so the system sends Begin. A job then runs in the background: it waits the time to beat and reports
+         the result through the controller's own OnDone / OnHang / OnBasket. While it runs, you stay put.
+      4. A job that is not opened within 4s goes on cooldown, so the script does not loop on it.
 
-    SHIFT
-      Start         Shifts.Start { WorkplaceId } on channel "Shifts".
-      Results       Collect 1.5s after Results, as the game does after its results window.
+    CHECKS
+      Folding   ClothingStack Messy, not Empty, not held (ClothingStackConstants.Holder)
+      Restock   ClothingStack Empty, carrying stock that fits the stand (StockKinds.Fits)
+      Mop       Spill Dirt > 0, not being mopped, and you hold a mop (SpillConstants.HeldMop)
+      Iron      IroningBoard
+      Dress     Mannequin
+      Hang      ClothesRail, and you carry returns. The gap is chosen by size: SizeAt(OrderOf(rail), #Shirts(rail), gap)
+                must be in the carried sizes string, the same test HangController applies before OnHang.
+      Mop kit   Giver whose GiverConfigs ItemKey is "Mop", when a spill needs a mop and you have none
+      Stock     Giver whose ItemKey is "StockBox", when a stand is empty and you carry nothing
+      Storage   StoragePoint. Sent as SendChangeRequest(eid, tostring(Giver), TakeItem), the same message
+                ClientStoragePointSystem sends for "Take"
+      Booth     FittingBooth, when there is a rail and you carry no returns (BoothMessage.Collect)
+      Till      StaffStation. The system claims it (StaffStationConstants.MessageType.Claim). When a customer is served,
+                TillController.Open runs and the basket goes out as OnBasket(#Sale.Items, Slips = 0).
+      Any job whose ForUserId is someone else is skipped (MayWork).
 
-    WHAT IS AUTOMATED IN REACH
-      Pickups
-        Mop kit     Giver with GiverConfigs ItemKey "Mop", when a spill needs a mop and you have none.
-        Stock box   Giver with ItemKey "StockBox", when a stand is empty and you carry nothing.
-        Storage     StoragePoint, sent as SendChangeRequest(eid, cc, GiverConstants.MessageType.TakeItem),
-                    the same message the storage dialog's "Take" sends. Only when a stand is empty.
-        Booth       FittingBooth, collects returns when you carry none (BoothMessage.Collect via Activated).
-      Tasks (each hooks Controller.Open, returns true so the system sends Begin, then reports the
-      completion after the time to beat)
-        Folding     ClothingStack, Messy, not held            1:15   OnDone(Count * folds, false)
-        Restock     ClothingStack, Empty, carrying stock      0:45   OnDone(Shirts, false)
-        Mop         Spill with Dirt > 0, holding a mop        0:30   OnDone(Remaining, false)
-        Hang        ClothesRail, carrying returns             0:55   OnHang(gap) for each gap
-        Iron        IroningBoard                              0:45   OnDone(0)
-        Dress       Mannequin                                 0:45   OnDone(0)
-        Till        StaffStation, claimed while you stand at it. Completion is OnBasket(Sale.Items, 0)
-                    when a customer is served (asynchronous, no wait).
+    TELEPORTS
+      Only to the interaction you are about to work on, and to the manager and the door
+      (telepad AffordableFashionStoreExterior) at the shift boundaries.
 
     CAR
       Boost         hold a key. A VectorForce on the vehicle root adds AssemblyMass * accel along the
@@ -40,9 +42,8 @@
       Weight        density multiplier. Min 0.95.
 
     NOT VERIFIED
-      Nothing here was run in Roblox. Each step prints [zaibatsu] to the console.
-      Whether the game's own prompt range is close to RADIUS, whether the server accepts completion
-      without the minigame, and the gap/basket payload shapes are all unknown.
+      Whether the server accepts a completion that was not preceded by the minigame. Each step prints
+      [zaibatsu] to the console, and the Job line shows the job, the rounds left and the done count.
 ]]
 
 local BASE = "https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/refs/heads/main/"
@@ -71,38 +72,42 @@ local world = require(RS.PlatformClient.ECS.ClientWorld)
 local Components = require(RS.Shared.ECS.Components)
 local PlaceMap = safeRequire(RS.Client.World.PlaceMapConfig)
 local ClothingConst = safeRequire(RS.Shared.World.ClothingStack.ClothingStackConstants)
+local StockKinds = safeRequire(RS.Shared.World.ClothingStack.StockKinds)
 local SpillConst = safeRequire(RS.Shared.World.Spill.SpillConstants)
 local BoothConst = safeRequire(RS.Shared.World.BoothReturns.BoothReturnsConstants)
 local GiverConst = safeRequire(RS.PlatformShared.World.Giver.GiverConstants)
 local GiverConfigs = safeRequire(RS.Shared.World.GiverConfigs)
+local ComponentShapeBind = safeRequire(RS.PlatformShared.World.ComponentShape.ComponentShapeBind)
+local StaffStationConst = safeRequire(RS.Shared.World.StaffStation.StaffStationConstants)
 local ECSChange = safeRequire(RS.PlatformClient.ECS.ECSReplicationChangeController)
 
 local Channel = Net.channel(ShiftConst.ChannelId)
 local MT = ShiftConst.MessageType
 local Refusal = ShiftConst.Refusal
 
+-- ClientStoragePointSystem sends TakeItem with tostring(Giver); ClientGiverSystem activates givers with the same id
+local GIVER_CC = Components.Giver and tostring(Components.Giver) or nil
+
 local TUNES = RS.Shared.Vehicle.Tunes
 local WEIGHT_MIN, WEIGHT_MAX = 0.95, 4
 local COLLECT_DELAY = 1.5
 local MANAGER_RANGE = 12
-local RADIUS = 14          -- studs. Only interactions this close to the character are used
-local RETRY_TASK = 40      -- seconds before the same interaction is tried again
-local RETRY_PICKUP = 20
-local RETRY_TILL = 60
+local TILL_HOLD = 90
+local TILL_RETRY = 600
 
--- time to beat per kind (Shared/Shifts/TaskKinds.lua). time = 0 means there is no minigame to wait for
+-- time to beat per kind (Shared/Shifts/TaskKinds.lua). time 0 = nothing to wait for
 local KIND = {
     Tidy = { label = "Folding", time = 75 },
     Restock = { label = "Restock", time = 45 },
     Mop = { label = "Mop", time = 30 },
-    Booth = { label = "Booth", time = 0 },
-    Hang = { label = "Hang", time = 55 },
     Iron = { label = "Iron", time = 45 },
     Dress = { label = "Dress", time = 45 },
-    Till = { label = "Till", time = 50, async = true },
+    Hang = { label = "Hang", time = 55 },
     MopKit = { label = "Mop kit", time = 0 },
     Stock = { label = "Stock box", time = 0 },
     Storage = { label = "Storage", time = 0 },
+    Booth = { label = "Booth", time = 0 },
+    Till = { label = "Till", time = 50, async = true },
 }
 
 --------------------------------------------------------------------------------
@@ -138,9 +143,11 @@ local Shift = {
 
 local Auto = {
     tasks = true,
-    pendingUntil = 0,
-    tried = {},       -- eid -> os.clock() of the last attempt
-    inReach = 0,
+    cool = {},            -- eid -> os.clock() until which it is skipped
+    openedAt = 0,         -- os.clock() of the last hooked Open
+    jobActive = false,    -- a background job (completion or hang) is running
+    jobUntil = 0,         -- safety limit for waiting on a job
+    tillHoldUntil = 0,    -- stay at the till until this time
     note = "idle",
     done = 0,
 }
@@ -213,6 +220,10 @@ local function cooldown(seconds, text)
     log("cooldown", seconds, text)
 end
 
+local function cooldownFor(eid, seconds)
+    Auto.cool[eid] = os.clock() + seconds
+end
+
 local function fmtTime(seconds)
     seconds = math.floor(seconds)
     return ("%d:%02d"):format(seconds // 60, seconds % 60)
@@ -229,15 +240,20 @@ local function activate(eid, cc)
     end))
 end
 
-local function heldMop()
-    if not SpillConst then return false end
-    local ok, v = pcall(SpillConst.HeldMop, lp.Character)
-    return ok and v ~= nil
+local function carriedStockObj()
+    if not ClothingConst then return nil end
+    local ok, v = pcall(ClothingConst.CarriedStock, lp.Character)
+    if ok then return v end
+    return nil
 end
 
 local function carriedStock()
-    if not ClothingConst then return false end
-    local ok, v = pcall(ClothingConst.CarriedStock, lp.Character)
+    return carriedStockObj() ~= nil
+end
+
+local function heldMop()
+    if not SpillConst then return false end
+    local ok, v = pcall(SpillConst.HeldMop, lp.Character)
     return ok and v ~= nil
 end
 
@@ -245,6 +261,13 @@ local function carriedReturns()
     if not BoothConst then return false end
     local ok, v = pcall(BoothConst.CarriedReturns, lp.Character)
     return ok and v ~= nil
+end
+
+local function pickupDone(kind)
+    if kind == "MopKit" then return heldMop() end
+    if kind == "Stock" or kind == "Storage" then return carriedStock() end
+    if kind == "Booth" then return carriedReturns() end
+    return false
 end
 
 -- the GiverConfigs ItemKey for a Giver entity (Mop, StockBox, WaterPaperCup, ...)
@@ -260,6 +283,23 @@ local function giverItemKey(eid)
         return cfg.ItemKey
     end
     return nil
+end
+
+-- does the stock you carry fit the stand (StockKinds.Fits, the same test openRestock uses)
+local function fitsStand(eid)
+    local stock = carriedStockObj()
+    if stock == nil then return false end
+    if not StockKinds then return true end
+    local bound = world:get(eid, Components.BindedInstance)
+    local inst = bound and bound.instance
+    if not inst then return true end
+    local fixture = inst
+    if ComponentShapeBind and ComponentShapeBind.Fixture then
+        local okF, f = pcall(ComponentShapeBind.Fixture, inst)
+        if okF and f then fixture = f end
+    end
+    local okFits, fits = pcall(StockKinds.Fits, stock, fixture)
+    return okFits and fits == true
 end
 
 local function hasDirtySpill()
@@ -278,8 +318,23 @@ local function hasEmptyStack()
     return false
 end
 
+local function hasRail()
+    if not Components.ClothesRail then return false end
+    for _ in world:query(Components.ClothesRail) do
+        return true
+    end
+    return false
+end
+
+-- MayWork: a job assigned to someone else (ForUserId) is not ours
+local function mayWork(eid, comp)
+    local d = world:get(eid, comp)
+    if type(d) ~= "table" then return true end
+    return d.ForUserId == nil or d.ForUserId == lp.UserId
+end
+
 --------------------------------------------------------------------------------
--- travel: only the shift flow moves the character
+-- travel
 --------------------------------------------------------------------------------
 
 local function teleportDirect(pos)
@@ -333,82 +388,126 @@ local function travelToDoor(wp)
 end
 
 --------------------------------------------------------------------------------
--- hooks on Controller.Open: the work system sends Begin, then completion is scheduled
+-- background jobs: the completion is reported through the controller's own callbacks
 --------------------------------------------------------------------------------
 
-local function finishLater(delay, label, fn, ...)
-    local args = table.pack(...)
-    task.delay(delay, function()
-        if not running then return end
-        local ok, err = pcall(fn, table.unpack(args, 1, args.n))
+local function startJob(label, delay, fn)
+    Auto.jobActive = true
+    Auto.jobUntil = os.clock() + delay + 120
+    task.spawn(function()
+        task.wait(delay)
+        local ok, err = pcall(fn)
         if ok then
             Auto.done = Auto.done + 1
             log(label, "reported")
         else
             warn("[zaibatsu] " .. label .. " failed: " .. tostring(err))
         end
+        Auto.jobActive = false
     end)
 end
 
+-- HangController applies the same test before OnHang: the gap size must be one of the carried sizes
+local function runHang(p)
+    if not BoothConst then return 0 end
+    local rail = p.Rail
+    local okS, shirts = pcall(BoothConst.Shirts, rail)
+    local count = (okS and type(shirts) == "table") and #shirts or 0
+    local okO, order = pcall(BoothConst.OrderOf, rail)
+    if count < 2 or not okO or type(order) ~= "string" or order == "" then
+        warn("[zaibatsu] hang: cannot read the rail layout")
+        return 0
+    end
+    local placed = 0
+    for _ = 1, 40 do
+        if not running or not Auto.tasks then break end
+        local okC, sizes = pcall(p.Carried)
+        if not okC or type(sizes) ~= "string" or #sizes == 0 then break end
+        local okG, gaps = pcall(p.Gaps)
+        if not okG or type(gaps) ~= "table" then break end
+        local hit = nil
+        for _, gap in pairs(gaps) do
+            local need = BoothConst.SizeAt(order, count, gap)
+            if need ~= "" and string.find(sizes, need, 1, true) then
+                hit = gap
+                break
+            end
+        end
+        if hit == nil then
+            log("hang: no gap fits the carried sizes", sizes)
+            break
+        end
+        if not pcall(p.OnHang, hit) then break end
+        placed = placed + 1
+        log("hang: gap", hit)
+        task.wait(1.5)
+    end
+    return placed
+end
+
+-- each controller: the job it runs when Open is called. start(params, delay) must not block
 local Controllers = {
     {
         mod = safeRequire(RS.Client.World.ClothingStack.FoldingController),
         kind = "Tidy",
-        schedule = function(p, delay)
+        start = function(p, delay)
             local folds = p.Garment and #p.Garment.Folds or 1
-            finishLater(delay, "folding", p.OnDone, (p.Count or ClothingConst.Shirts) * folds, false)
+            local crisp = (p.Count or ClothingConst.Shirts) * folds
+            startJob("folding", delay, function() p.OnDone(crisp, false) end)
         end,
     },
     {
         mod = safeRequire(RS.Client.World.ClothingStack.RestockController),
         kind = "Restock",
-        schedule = function(p, delay)
-            finishLater(delay, "restock", p.OnDone, ClothingConst.Shirts, false)
+        start = function(p, delay)
+            startJob("restock", delay, function() p.OnDone(ClothingConst.RestockShirts, false) end)
         end,
     },
     {
         mod = safeRequire(RS.Client.World.Spill.MoppingController),
         kind = "Mop",
-        schedule = function(p, delay)
-            finishLater(delay, "mop", p.OnDone, p.Remaining or 10, false)
+        start = function(p, delay)
+            local nice = p.Remaining or 10
+            startJob("mop", delay, function() p.OnDone(nice, false) end)
         end,
     },
     {
         mod = safeRequire(RS.Client.World.Ironing.IroningController),
         kind = "Iron",
-        schedule = function(p, delay)
-            finishLater(delay, "iron", p.OnDone, 0)
+        start = function(p, delay)
+            startJob("iron", delay, function() p.OnDone(0) end)
         end,
     },
     {
         mod = safeRequire(RS.Client.World.Mannequin.DressController),
         kind = "Dress",
-        schedule = function(p, delay)
-            finishLater(delay, "dress", p.OnDone, 0)
+        start = function(p, delay)
+            startJob("dress", delay, function() p.OnDone(0) end)
         end,
     },
     {
         mod = safeRequire(RS.Client.World.BoothReturns.HangController),
         kind = "Hang",
-        schedule = function(p, delay)
-            local okG, gaps = pcall(p.Gaps)
-            if not okG or type(gaps) ~= "table" then
-                warn("[zaibatsu] hang: Gaps() failed")
-                return
-            end
-            local i = 0
-            for _, gap in pairs(gaps) do
-                i = i + 1
-                finishLater(delay + (i - 1) * 1.5, "hang gap " .. tostring(i), p.OnHang, gap)
-            end
+        start = function(p, delay)
+            startJob("hang", delay, function() runHang(p) end)
         end,
     },
     {
         mod = safeRequire(RS.Client.World.StaffStation.TillController),
         kind = "Till",
-        schedule = function(p, delay)
-            local items = (p.Sale and p.Sale.Items) or {}
-            finishLater(delay, "till basket", p.OnBasket, items, 0)
+        start = function(p, delay)
+            local count = (p.Sale and p.Sale.Items and #p.Sale.Items) or 0
+            Auto.tillHoldUntil = math.max(Auto.tillHoldUntil, os.clock() + delay + 5)
+            task.spawn(function()
+                task.wait(delay)
+                local ok, err = pcall(p.OnBasket, count, 0)
+                if ok then
+                    Auto.done = Auto.done + 1
+                    log("till basket sent", count)
+                else
+                    warn("[zaibatsu] till basket failed: " .. tostring(err))
+                end
+            end)
         end,
     },
 }
@@ -426,15 +525,13 @@ local function installHook(entry)
         end
         local info = KIND[entry.kind]
         local delay = info.time + math.random() * 2
-        local ok, err = pcall(entry.schedule, params, delay)
+        local ok, err = pcall(entry.start, params, delay)
         if not ok then
-            warn("[zaibatsu] schedule " .. entry.kind .. " failed: " .. tostring(err))
+            warn("[zaibatsu] start " .. entry.kind .. " failed: " .. tostring(err))
             return orig(params, ...)
         end
-        if not info.async then
-            Auto.pendingUntil = math.max(Auto.pendingUntil, os.clock() + delay)
-        end
-        log(info.label, "opened, reports in", math.floor(delay), "s")
+        Auto.openedAt = os.clock()
+        log(info.label, "opened, about", math.floor(delay), "s")
         return true
     end
 end
@@ -444,67 +541,18 @@ for _, entry in ipairs(Controllers) do
 end
 
 --------------------------------------------------------------------------------
--- what is in reach
+-- candidates
 --------------------------------------------------------------------------------
 
-local function findInteractions(comp)
-    local out = {}
-    if not (comp and Components.Interaction) then return out end
-    local hrp = getHRP()
-    if not hrp then return out end
-    for eid, interaction in world:query(Components.Interaction, comp) do
-        local part = interaction.InteractionPoint
-        if interaction.Active and typeof(part) == "Instance" and part:IsA("BasePart")
-            and interaction.ControllingComponent then
-            local dist = (part.Position - hrp.Position).Magnitude
-            if dist <= RADIUS then
-                table.insert(out, {
-                    eid = eid,
-                    part = part,
-                    cc = interaction.ControllingComponent,
-                    dist = dist,
-                })
-            end
-        end
-    end
-    table.sort(out, function(a, b) return a.dist < b.dist end)
-    return out
-end
-
--- each entry: the component that marks the interaction, and a check returning its kind or nil
-local TASKS = {
+-- prio 1 = direct work, 2 = pickups, 3 = till. opens = the job should reach Controller.Open
+local SPECS = {
     {
-        comp = Components.Giver,
-        retry = RETRY_PICKUP,
-        check = function(eid)
-            local key = giverItemKey(eid)
-            if key == "Mop" and hasDirtySpill() and not heldMop() then
-                return "MopKit"
-            end
-            if key == "StockBox" and hasEmptyStack() and not carriedStock() then
-                return "Stock"
-            end
-            return nil
-        end,
-    },
-    {
-        comp = Components.StoragePoint,
-        retry = RETRY_PICKUP,
-        mode = "storage",
-        check = function()
-            if hasEmptyStack() and not carriedStock() then
-                return "Storage"
-            end
-            return nil
-        end,
-    },
-    {
-        comp = Components.ClothingStack,
+        name = "Stack", prio = 1, opens = true, comp = Components.ClothingStack,
         check = function(eid)
             local stack = world:get(eid, Components.ClothingStack)
             if not stack then return nil end
             if stack.Empty then
-                return carriedStock() and "Restock" or nil
+                return fitsStand(eid) and "Restock" or nil
             end
             if not stack.Messy then return nil end
             if ClothingConst and ClothingConst.Holder(stack, workspace:GetServerTimeNow()) ~= nil then
@@ -514,7 +562,7 @@ local TASKS = {
         end,
     },
     {
-        comp = Components.Spill,
+        name = "Spill", prio = 1, opens = true, comp = Components.Spill,
         check = function(eid)
             local spill = world:get(eid, Components.Spill)
             if not spill or (spill.Dirt or 0) <= 0 then return nil end
@@ -523,105 +571,210 @@ local TASKS = {
         end,
     },
     {
-        comp = Components.IroningBoard,
+        name = "Iron", prio = 1, opens = true, comp = Components.IroningBoard,
         check = function() return "Iron" end,
     },
     {
-        comp = Components.Mannequin,
+        name = "Dress", prio = 1, opens = true, comp = Components.Mannequin,
         check = function() return "Dress" end,
     },
     {
-        comp = Components.FittingBooth,
-        check = function()
-            if carriedReturns() then return nil end
-            return "Booth"
-        end,
-    },
-    {
-        comp = Components.ClothesRail,
+        name = "Hang", prio = 1, opens = true, comp = Components.ClothesRail,
         check = function()
             return carriedReturns() and "Hang" or nil
         end,
     },
     {
-        comp = Components.StaffStation,
-        retry = RETRY_TILL,
-        check = function() return "Till" end,
+        name = "Giver", prio = 2, pickup = true, comp = Components.Giver,
+        check = function(eid)
+            local live = world:get(eid, Components.Interaction)
+            if GIVER_CC and (not live or live.ControllingComponent ~= GIVER_CC) then return nil end
+            local key = giverItemKey(eid)
+            if key == "Mop" and hasDirtySpill() and not heldMop() then return "MopKit" end
+            if key == "StockBox" and hasEmptyStack() and not carriedStock() then return "Stock" end
+            return nil
+        end,
+    },
+    {
+        name = "Storage", prio = 2, pickup = true, mode = "storage", comp = Components.StoragePoint,
+        check = function()
+            if hasEmptyStack() and not carriedStock() then return "Storage" end
+            return nil
+        end,
+    },
+    {
+        name = "Booth", prio = 2, pickup = true, comp = Components.FittingBooth,
+        check = function()
+            if hasRail() and not carriedReturns() then return "Booth" end
+            return nil
+        end,
+    },
+    {
+        name = "Till", prio = 3, comp = Components.StaffStation,
+        check = function(eid)
+            -- ClientStaffStationSystem only sends Claim when MayClaim passes
+            if not StaffStationConst then return "Till" end
+            local data = world:get(eid, Components.StaffStation)
+            if not data then return nil end
+            local okM, may = pcall(StaffStationConst.MayClaim, data, lp.UserId, workspace:GetServerTimeNow())
+            if okM and may then return "Till" end
+            return nil
+        end,
     },
 }
 
--- the nearest interaction that is in reach and has something to do
-local function pickNearby()
+local function gatherCandidates()
     local now = os.clock()
-    local best = nil
-    local reach = 0
-    for _, spec in ipairs(TASKS) do
+    local hrp = getHRP()
+    local list, stats = {}, {}
+    if not (hrp and Components.Interaction) then
+        return list, stats
+    end
+    for _, spec in ipairs(SPECS) do
+        local st = { seen = 0, ok = 0 }
+        stats[spec.name] = st
         if spec.comp then
-            for _, t in ipairs(findInteractions(spec.comp)) do
-                reach = reach + 1
-                local last = Auto.tried[t.eid]
-                if last == nil or now - last > (spec.retry or RETRY_TASK) then
-                    local kind = spec.check(t.eid)
-                    if kind and (best == nil or t.dist < best.dist) then
-                        t.kind = kind
-                        t.mode = spec.mode or "activate"
-                        best = t
+            for eid, interaction in world:query(Components.Interaction, spec.comp) do
+                local part = interaction.InteractionPoint
+                if interaction.Active and typeof(part) == "Instance" and part:IsA("BasePart")
+                    and interaction.ControllingComponent then
+                    st.seen = st.seen + 1
+                    local cool = Auto.cool[eid]
+                    if (cool == nil or now >= cool) and mayWork(eid, spec.comp) then
+                        local okC, kind = pcall(spec.check, eid)
+                        if not okC then
+                            warn("[zaibatsu] check " .. spec.name .. ": " .. tostring(kind))
+                        elseif kind then
+                            st.ok = st.ok + 1
+                            table.insert(list, {
+                                eid = eid,
+                                part = part,
+                                cc = interaction.ControllingComponent,
+                                spec = spec,
+                                kind = kind,
+                                prio = spec.prio,
+                                dist = (part.Position - hrp.Position).Magnitude,
+                            })
+                        end
                     end
                 end
             end
         end
     end
-    Auto.inReach = reach
-    return best
+    table.sort(list, function(a, b)
+        if a.prio ~= b.prio then return a.prio < b.prio end
+        return a.dist < b.dist
+    end)
+    return list, stats
 end
 
-local function runTask(t)
-    local info = KIND[t.kind]
-    Auto.tried[t.eid] = os.clock()
+local function summarize(stats)
+    local parts = {}
+    for _, spec in ipairs(SPECS) do
+        local st = stats[spec.name]
+        if st and st.seen > 0 then
+            table.insert(parts, ("%s %d/%d"):format(spec.name, st.ok, st.seen))
+        end
+    end
+    if #parts == 0 then
+        return "no active jobs yet"
+    end
+    return "ok/seen " .. table.concat(parts, ", ")
+end
 
-    if t.mode == "storage" then
+local function waitJob()
+    while running and Auto.tasks and Auto.jobActive and os.clock() < Auto.jobUntil do
+        task.wait(0.5)
+    end
+    Auto.jobActive = false
+end
+
+local function actOn(c)
+    local info = KIND[c.kind]
+    local startedAt = os.clock()
+    Auto.note = info.label .. ": going there"
+    log("go to", c.kind, ("%.0f studs"):format(c.dist))
+
+    local okW, reason = teleportDirect(c.part.Position)
+    if not okW then
+        cooldownFor(c.eid, 20)
+        Auto.note = info.label .. ": walk failed (" .. tostring(reason) .. ")"
+        return
+    end
+    task.wait(0.4)
+
+    local okNow, still = pcall(c.spec.check, c.eid)
+    local live = world:get(c.eid, Components.Interaction)
+    if not (okNow and still and live and live.Active) then
+        cooldownFor(c.eid, 10)
+        Auto.note = info.label .. ": no longer available"
+        log("gone", c.kind)
+        return
+    end
+
+    if c.spec.mode == "storage" then
         Auto.note = info.label .. ": taking stock"
-        if ECSChange and GiverConst then
+        if ECSChange and GiverConst and GIVER_CC then
             pcall(function()
-                ECSChange.SendChangeRequest(t.eid, t.cc, GiverConst.MessageType.TakeItem)
+                ECSChange.SendChangeRequest(c.eid, GIVER_CC, GiverConst.MessageType.TakeItem)
             end)
         end
         if waitUntil(carriedStock, 6) then
-            log("stock taken from storage")
+            Auto.note = info.label .. ": stock taken"
         else
-            log("storage take did nothing")
+            cooldownFor(c.eid, 120)
+            Auto.note = info.label .. ": nothing taken"
         end
         return
     end
 
-    if not activate(t.eid, t.cc) then
+    if not activate(c.eid, c.cc) then
+        cooldownFor(c.eid, 30)
         Auto.note = info.label .. ": insert failed"
         return
     end
-    Auto.note = info.label .. ": activated"
 
-    local picked = waitUntil(function()
-        return world:get(t.eid, Components.Activated) == nil
-    end, 6)
-    if not picked then
+    local consumed = waitUntil(function()
+        return world:get(c.eid, Components.Activated) == nil
+    end, 5)
+    if not consumed then
+        cooldownFor(c.eid, 60)
         Auto.note = info.label .. ": not picked up"
-        log("not picked up", t.kind)
+        log("not picked up", c.kind)
+        return
+    end
+
+    if c.spec.pickup then
+        if waitUntil(function() return pickupDone(c.kind) end, 8) then
+            cooldownFor(c.eid, 5)
+            Auto.note = info.label .. ": taken"
+        else
+            cooldownFor(c.eid, 120)
+            Auto.note = info.label .. ": not taken"
+        end
         return
     end
 
     if info.async then
-        Auto.note = info.label .. ": waiting for a customer"
+        Auto.tillHoldUntil = os.clock() + TILL_HOLD
+        cooldownFor(c.eid, TILL_RETRY)
+        Auto.note = "Till: holding for a customer"
+        log("till claimed")
         return
     end
 
-    if info.time > 0 then
-        Auto.note = ("%s %s: working"):format(info.label, fmtTime(info.time))
-        while running and Auto.tasks and os.clock() < Auto.pendingUntil do
-            task.wait(0.5)
+    if c.spec.opens then
+        local opened = waitUntil(function() return Auto.openedAt >= startedAt end, 4)
+        if not opened then
+            cooldownFor(c.eid, 120)
+            Auto.note = info.label .. ": did not open"
+            log("did not open", c.kind)
+            return
         end
+        Auto.note = ("%s %s: working"):format(info.label, fmtTime(info.time))
+        waitJob()
+        cooldownFor(c.eid, 30)
         Auto.note = info.label .. ": finished"
-    else
-        Auto.note = info.label .. ": picked up"
     end
 end
 
@@ -630,13 +783,15 @@ task.spawn(function()
         task.wait(0.5)
         if Auto.tasks and Work.on and Shift.onShift then
             local ok, err = pcall(function()
-                local t = pickNearby()
-                if t then
-                    runTask(t)
-                elseif Auto.inReach == 0 then
-                    Auto.note = "nothing in reach"
+                if os.clock() < Auto.tillHoldUntil then
+                    Auto.note = "holding till for a customer"
+                    return
+                end
+                local list, stats = gatherCandidates()
+                if #list > 0 then
+                    actOn(list[1])
                 else
-                    Auto.note = "waiting"
+                    Auto.note = "nothing to do, " .. summarize(stats)
                 end
             end)
             if not ok then
@@ -817,7 +972,7 @@ end))
 local function markOnShift()
     if not Shift.onShift then
         Shift.seenAt = os.clock()
-        Auto.tried = {}
+        Auto.cool = {}
         log("shift started")
     end
     Shift.onShift = true
@@ -1112,7 +1267,7 @@ JobBox:CreateToggle({
 
 JobBox:CreateToggle({
     Name = "Auto tasks",
-    Desc = "Act on tasks and pickups within reach. You walk between them",
+    Desc = "Teleport to each job and do it",
     Flag = "AutoTasks",
     CurrentValue = true,
     Callback = function(v)
@@ -1152,11 +1307,12 @@ Status = JobBox:CreateStatus({
 })
 
 JobBox:CreateStatus({
-    Name = "Task",
+    Name = "Job",
     Style = "Row",
     UpdateRate = 1,
     Update = function()
-        return ("%s | in reach %d | done %d"):format(Auto.note, Auto.inReach, Auto.done)
+        local rounds = lp:GetAttribute("WorkRoundsLeft")
+        return ("%s | rounds %s | done %d"):format(Auto.note, tostring(rounds or "?"), Auto.done)
     end,
 })
 
