@@ -75,6 +75,7 @@ local pasteBusy = false
 local rot = 0
 local ghosts = {} -- {model, relCF}
 local aimPos = nil -- phone: where the ghost sits (set by a tap in paste mode); nil = screen centre
+local gizmoPos = nil -- set when the axis gizmo is in control; overrides aimPos/mouse while dragging
 local lastTap = nil -- last machine tapped, used by "select nearby"
 local status = "rảnh"
 local undoStack = {}
@@ -676,6 +677,156 @@ function TAP.selectInRect(a, b)
 end
 
 -- Ghosts and paste
+-- Axis gizmo: a red handle (Z axis, the dashed line in your screenshot) and a green handle (X axis,
+-- the solid line). Drag a handle to slide the ghost only along that axis, instead of a free drag.
+-- Works on the paste ghost and on a moved selection alike, through GIZMO.attach.
+local GIZMO = { active = false, onMove = nil, getPos = nil, dragAxis = nil, dragStart = nil, startPos = nil }
+
+function GIZMO.build()
+    if GIZMO.gui then
+        return
+    end
+    local gui = Instance.new("BillboardGui")
+    gui.Name = "MTC_Gizmo"
+    gui.Size = UDim2.fromOffset(300, 300)
+    gui.AlwaysOnTop = true
+    gui.Parent = nameFolder
+    gui.Enabled = false
+
+    local function line(color)
+        local f = Instance.new("Frame")
+        f.AnchorPoint = Vector2.new(0.5, 0.5)
+        f.Position = UDim2.fromScale(0.5, 0.5)
+        f.BackgroundColor3 = color
+        f.BorderSizePixel = 0
+        f.Parent = gui
+        return f
+    end
+    local function handle(color)
+        local b = Instance.new("TextButton")
+        b.AnchorPoint = Vector2.new(0.5, 0.5)
+        b.Size = UDim2.fromOffset(22, 22)
+        b.BackgroundColor3 = color
+        b.Text = ""
+        b.AutoButtonColor = false
+        b.ZIndex = 5
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(1, 0)
+        corner.Parent = b
+        b.Parent = gui
+        return b
+    end
+
+    local green = Color3.fromRGB(70, 220, 90)
+    local red = Color3.fromRGB(220, 60, 60)
+    local lineX = line(green)
+    lineX.Size = UDim2.fromOffset(240, 3)
+    local lineZ = line(red)
+    lineZ.Size = UDim2.fromOffset(3, 240)
+    local dash = Instance.new("UIStroke")
+    dash.Color = red
+    dash.Thickness = 0
+    dash.Parent = lineZ
+
+    local hPos = handle(green)
+    hPos.Position = UDim2.fromScale(1, 0.5) + UDim2.fromOffset(10, 0)
+    local hNeg = handle(green)
+    hNeg.Position = UDim2.fromScale(0, 0.5) + UDim2.fromOffset(-10, 0)
+    local hFwd = handle(red)
+    hFwd.Position = UDim2.fromScale(0.5, 0) + UDim2.fromOffset(0, -10)
+    local hBack = handle(red)
+    hBack.Position = UDim2.fromScale(0.5, 1) + UDim2.fromOffset(0, 10)
+
+    GIZMO.gui = gui
+    GIZMO.handles = { { h = hPos, axis = "x" }, { h = hNeg, axis = "x" }, { h = hFwd, axis = "z" }, { h = hBack, axis = "z" } }
+    for _, entry in ipairs(GIZMO.handles) do
+        entry.h.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                GIZMO.dragAxis = entry.axis
+                GIZMO.dragStart = nil
+            end
+        end)
+    end
+end
+
+-- Shows the gizmo at a CFrame, getPos() reads the live anchor point, onMove(newPos) is called while dragging.
+function GIZMO.attach(cf, getPos, onMove)
+    GIZMO.build()
+    GIZMO.active = true
+    GIZMO.getPos = getPos
+    GIZMO.onMove = onMove
+    GIZMO.gui.Enabled = true
+    local anchor = GIZMO.anchor
+    if not anchor then
+        anchor = Instance.new("Part")
+        anchor.Anchored = true
+        anchor.CanCollide = false
+        anchor.CanQuery = false
+        anchor.CanTouch = false
+        anchor.Transparency = 1
+        anchor.Size = Vector3.new(0.2, 0.2, 0.2)
+        anchor.Parent = nameFolder
+        GIZMO.anchor = anchor
+        GIZMO.gui.Adornee = anchor
+    end
+    anchor.CFrame = cf
+end
+
+function GIZMO.detach()
+    GIZMO.active = false
+    GIZMO.dragAxis = nil
+    if GIZMO.gui then
+        GIZMO.gui.Enabled = false
+    end
+end
+
+-- Projects the mouse or the last touch position onto the screen direction of one world axis.
+function GIZMO.dragDelta(originCf, axis)
+    local cam = WS.CurrentCamera
+    local screenPos = touchOnly() and aimPos or nil
+    local mouse2 = touchOnly() and nil or UIS:GetMouseLocation()
+    local dirWorld = axis == "x" and originCf.RightVector or originCf.LookVector
+    local originScreen = cam:WorldToScreenPoint(originCf.Position)
+    local tipScreen = cam:WorldToScreenPoint(originCf.Position + dirWorld * 4)
+    local screenDir = Vector2.new(tipScreen.X - originScreen.X, tipScreen.Y - originScreen.Y)
+    if screenDir.Magnitude < 0.001 then
+        return 0
+    end
+    screenDir = screenDir.Unit
+    local now = mouse2 or (screenPos and Vector2.new(0, 0))
+    if not now then
+        return 0
+    end
+    if not GIZMO.dragStart then
+        GIZMO.dragStart = now
+        return 0
+    end
+    local moved = now - GIZMO.dragStart
+    GIZMO.dragStart = now
+    local along = moved:Dot(screenDir)
+    return along * 0.05 -- studs per screen pixel, tuned for a comfortable drag
+end
+
+-- Called every frame while a handle is held.
+function GIZMO.step()
+    if not GIZMO.active or not GIZMO.dragAxis or not GIZMO.getPos then
+        return
+    end
+    local pos = GIZMO.getPos()
+    if not pos then
+        return
+    end
+    local cf = CFrame.new(pos) * CFrame.Angles(0, math.rad(rot), 0)
+    local delta = GIZMO.dragDelta(cf, GIZMO.dragAxis)
+    if delta ~= 0 and GIZMO.onMove then
+        local axisVec = GIZMO.dragAxis == "x" and cf.RightVector or cf.LookVector
+        GIZMO.onMove(pos + axisVec * delta)
+    end
+    if GIZMO.anchor then
+        GIZMO.anchor.CFrame = cf
+    end
+end
+
 local function stripGhost(g)
     for _, d in ipairs(g:GetDescendants()) do
         if d:IsA("Script") or d:IsA("LocalScript") or d:IsA("ProximityPrompt") or d:IsA("ClickDetector") then
@@ -715,6 +866,8 @@ end
 
 local function exitPaste()
     pasting = false
+    gizmoPos = nil
+    GIZMO.detach()
     rebuildGhosts()
     status = "rảnh"
 end
@@ -749,14 +902,41 @@ end
 
 -- Grid-snapped paste origin at the aim point, with the current rotation.
 local function basePoint()
-    local p = aimPoint()
+    local p = gizmoPos or aimPoint()
     if not p then
         return nil
+    end
+    if gizmoPos then
+        return CFrame.new(p) * CFrame.Angles(0, math.rad(rot), 0)
     end
     local g = math.max(H.gridSnap.Value, 1)
     local x = math.floor(p.X / g + 0.5) * g
     local z = math.floor(p.Z / g + 0.5) * g
     return CFrame.new(x, p.Y, z) * CFrame.Angles(0, math.rad(rot), 0)
+end
+
+-- Turns the axis gizmo on for the current paste ghost: starts it at the last aim point, grid-snapped.
+local function gizmoForPaste()
+    if not pasting then
+        return
+    end
+    local cf = basePoint()
+    if not cf then
+        notify("chưa có điểm để đặt trục, ngắm một chỗ trước", "Warning")
+        return
+    end
+    gizmoPos = cf.Position
+    GIZMO.attach(cf, function()
+        return gizmoPos
+    end, function(newPos)
+        gizmoPos = newPos
+    end)
+    notify("đã bật trục kéo. xanh lá trượt ngang, đỏ trượt dọc", "Success")
+end
+
+local function gizmoOff()
+    gizmoPos = nil
+    GIZMO.detach()
 end
 
 -- Undo helpers
@@ -1209,6 +1389,59 @@ local function moveSelected(offset)
             #moved == #recs and "Success" or "Warning"
         )
     end)
+end
+
+-- Drag-to-move: shows the axis gizmo at the selection's centre, previews the offset as you drag,
+-- then Xác nhận calls the normal moveSelected(offset) once you let go of the handles.
+local DRAGMOVE = { active = false, center = nil }
+
+local function dragMoveOff()
+    DRAGMOVE.active = false
+    gizmoOff()
+end
+
+local function dragMoveStart()
+    if gone then
+        return
+    end
+    local list = selectedList()
+    if #list == 0 then
+        notify("chọn máy trước", "Warning")
+        return
+    end
+    local sum, n = Vector3.zero, 0
+    for _, b in ipairs(list) do
+        local p = pivotOf(b)
+        if p then
+            sum += p.Position
+            n += 1
+        end
+    end
+    if n == 0 then
+        return
+    end
+    DRAGMOVE.center = sum / n
+    DRAGMOVE.active = true
+    gizmoPos = DRAGMOVE.center
+    GIZMO.attach(CFrame.new(DRAGMOVE.center), function()
+        return gizmoPos
+    end, function(newPos)
+        gizmoPos = newPos
+    end)
+    notify("kéo trục xanh lá hoặc đỏ để dời. xong thì bấm Xác nhận dời", "Success")
+end
+
+local function dragMoveConfirm()
+    if gone or not DRAGMOVE.active then
+        return
+    end
+    local offset = gizmoPos - DRAGMOVE.center
+    dragMoveOff()
+    if offset.Magnitude < 0.05 then
+        notify("chưa kéo gì, không dời")
+        return
+    end
+    moveSelected(offset)
 end
 
 local function stepVec(ax, ay, az)
@@ -2136,6 +2369,8 @@ local function unloadGraphyte(quiet)
     setDecorations(false)
     setFps(false)
     clearNameTags()
+    gizmoOff()
+    dragMoveOff()
     Lighting.GlobalShadows = origShadows
     local char = LP.Character
     local hum = char and char:FindFirstChildOfClass("Humanoid")
@@ -2192,6 +2427,7 @@ gStart2:CreateParagraph({
 })
 
 -- Chọn
+do
 local gPick = tSelect:CreateGroupbox({ Name = "Chọn máy", Side = "Left" })
 gPick:CreateLabel("PC: click chọn, kéo để chọn nhiều, Ctrl để bỏ chọn.")
 gPick:CreateButton({ Name = "Chọn tất cả", Callback = selectAllBuildings })
@@ -2207,8 +2443,10 @@ gFast:CreateButton({ Name = "Chọn hết loại này", Callback = selectType })
 gFast:CreateButton({ Name = "Làm mới danh sách loại", Callback = refreshTypeList })
 H.radiusSlider = gFast:CreateSlider({ Name = "Bán kính (studs)", Range = { 5, 200 }, Increment = 5, CurrentValue = 30 })
 gFast:CreateButton({ Name = "Chọn quanh điểm chạm cuối", Callback = selectNear })
+end
 
 -- Sao chép
+do
 local gCopy = tCopy:CreateGroupbox({ Name = "Sao chép", Side = "Left" })
 gCopy:CreateButton({ Name = "Sao chép vùng đã chọn", Callback = copySelected })
 H.pasteAfterCopy = gCopy:CreateToggle({ Name = "Dán ngay sau khi sao chép", CurrentValue = false })
@@ -2217,6 +2455,8 @@ local gPaste = tCopy:CreateGroupbox({ Name = "Dán", Side = "Right" })
 gPaste:CreateButton({ Name = "Bật / tắt chế độ dán", Callback = togglePaste })
 gPaste:CreateButton({ Name = "Đặt tại đây", Callback = placeHere })
 gPaste:CreateButton({ Name = "Xoay 90 độ", Callback = rotateStep })
+gPaste:CreateButton({ Name = "Bật trục kéo (xanh lá / đỏ)", Callback = gizmoForPaste })
+gPaste:CreateButton({ Name = "Tắt trục kéo", Callback = gizmoOff })
 gPaste:CreateButton({ Name = "Huỷ dán", Callback = exitPaste })
 gPaste:CreateButton({
     Name = "Ngắm lại giữa màn hình",
@@ -2233,8 +2473,10 @@ H.gridSnap = gPaste:CreateSlider({ Name = "Lưới (studs)", Range = { 1, 8 }, I
 H.skipMoney = gPaste:CreateToggle({ Name = "Bỏ kiểm tra tiền (tự chịu rủi ro)", CurrentValue = false })
 H.tapPlace = gPaste:CreateToggle({ Name = "Chạm để đặt máy khi dán (điện thoại)", CurrentValue = true })
 H.labelCost = gPaste:CreateLabel({ Text = "đang tính chi phí...", Update = COST.labelText, UpdateRate = 1 })
+end
 
 -- Sửa
+do
 local gDel = tEdit:CreateGroupbox({ Name = "Xoá", Side = "Left" })
 gDel:CreateButton({ Name = "Xoá vùng đã chọn (bấm 2 lần)", DoubleClick = true, Style = "Danger", Callback = deleteSelected })
 gDel:CreateButton({ Name = "Xoá nhanh", Callback = deleteSelected })
@@ -2256,11 +2498,16 @@ gMove:CreateButton({ Name = "Dời sang +Z", Callback = function() moveSelected(
 gMove:CreateButton({ Name = "Dời sang -Z", Callback = function() moveSelected(stepVec(0, 0, -1)) end })
 gMove:CreateButton({ Name = "Dời lên", Callback = function() moveSelected(stepVec(0, 1, 0)) end })
 gMove:CreateButton({ Name = "Dời xuống", Callback = function() moveSelected(stepVec(0, -1, 0)) end })
+gMove:CreateButton({ Name = "Dời bằng trục (kéo xanh lá / đỏ)", Callback = dragMoveStart })
+gMove:CreateButton({ Name = "Xác nhận dời", Callback = dragMoveConfirm })
+gMove:CreateButton({ Name = "Huỷ dời bằng trục", Style = "Danger", Callback = dragMoveOff })
 local gUndo = tEdit:CreateGroupbox({ Name = "Hoàn tác", Side = "Right" })
 gUndo:CreateButton({ Name = "Hoàn tác lần cuối", Callback = undoLast })
 gUndo:CreateLabel("giữ 30 thao tác: dán, xoá, thay, dời. dời máy cũng nối lại dây và ống của các máy đã dời.")
+end
 
 -- Thư viện
+do
 loadBuilds()
 refreshBuildOptions()
 local gBuilds = tLibrary:CreateGroupbox({ Name = "Build đã lưu", Side = "Left" })
@@ -2292,8 +2539,10 @@ gRec:CreateButton({ Name = "Bắt đầu ghi", Callback = REC.start })
 gRec:CreateButton({ Name = "Xong (lưu file)", Callback = REC.done })
 gRec:CreateButton({ Name = "Huỷ ghi", Style = "Danger", Callback = REC.cancel })
 H.recLabel = gRec:CreateLabel({ Text = "chưa ghi", Update = REC.text, UpdateRate = 1 })
+end
 
 -- Di chuyển
+do
 local gWalk = tMove:CreateGroupbox({ Name = "Đi bộ", Side = "Left" })
 H.walkOn = gWalk:CreateToggle({ Name = "Đổi tốc độ đi bộ", CurrentValue = false })
 H.walkSpeed = gWalk:CreateSlider({ Name = "Tốc độ đi", Range = { 16, 150 }, Increment = 1, CurrentValue = 16 })
@@ -2323,8 +2572,10 @@ H.antiFlingOn = gCollide:CreateToggle({
         end
     end,
 })
+end
 
 -- Khác
+do
 local gLook = tMisc:CreateGroupbox({ Name = "Hình ảnh", Side = "Left" })
 H.noPollutionOn = gLook:CreateToggle({
     Name = "Tắt hiệu ứng ô nhiễm",
@@ -2404,6 +2655,7 @@ H.gEvent:CreateLabel({
     end,
     UpdateRate = 1,
 })
+end
 
 -- Cài đặt: Graphyte's own config, keys, look, stats, unload
 local gCfg = tSettings:CreateGroupbox({ Name = "Cấu hình Graphyte", Side = "Left" })
@@ -2624,6 +2876,10 @@ track(RunService.Heartbeat:Connect(function(dt)
 end))
 
 track(RunService.RenderStepped:Connect(function()
+    GIZMO.step()
+    if DRAGMOVE.active then
+        return
+    end
     if not pasting or #ghosts == 0 then
         return
     end
