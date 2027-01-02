@@ -77,7 +77,6 @@ local SpillConst = safeRequire(RS.Shared.World.Spill.SpillConstants)
 local BoothConst = safeRequire(RS.Shared.World.BoothReturns.BoothReturnsConstants)
 local GiverConst = safeRequire(RS.PlatformShared.World.Giver.GiverConstants)
 local GiverConfigs = safeRequire(RS.Shared.World.GiverConfigs)
-local ComponentShapeBind = safeRequire(RS.PlatformShared.World.ComponentShape.ComponentShapeBind)
 local StaffStationConst = safeRequire(RS.Shared.World.StaffStation.StaffStationConstants)
 local ECSChange = safeRequire(RS.PlatformClient.ECS.ECSReplicationChangeController)
 
@@ -285,20 +284,16 @@ local function giverItemKey(eid)
     return nil
 end
 
--- does the stock you carry fit the stand (StockKinds.Fits, the same test openRestock uses)
+-- does the stock you carry fit the stand. ClientClothingStackSystem calls openRestock(entity, bound Model),
+-- and only when StockKinds.Fits(CarriedStock, that Model) holds
 local function fitsStand(eid)
     local stock = carriedStockObj()
     if stock == nil then return false end
     if not StockKinds then return true end
     local bound = world:get(eid, Components.BindedInstance)
     local inst = bound and bound.instance
-    if not inst then return true end
-    local fixture = inst
-    if ComponentShapeBind and ComponentShapeBind.Fixture then
-        local okF, f = pcall(ComponentShapeBind.Fixture, inst)
-        if okF and f then fixture = f end
-    end
-    local okFits, fits = pcall(StockKinds.Fits, stock, fixture)
+    if not (inst and inst:IsA("Model")) then return false end
+    local okFits, fits = pcall(StockKinds.Fits, stock, inst)
     return okFits and fits == true
 end
 
@@ -551,6 +546,8 @@ local SPECS = {
         check = function(eid)
             local stack = world:get(eid, Components.ClothingStack)
             if not stack then return nil end
+            local bound = world:get(eid, Components.BindedInstance)
+            if not (bound and bound.instance and bound.instance:IsA("Model")) then return nil end
             if stack.Empty then
                 return fitsStand(eid) and "Restock" or nil
             end
