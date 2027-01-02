@@ -25,8 +25,10 @@
       Storage   StoragePoint. Sent as SendChangeRequest(eid, tostring(Giver), TakeItem), the same message
                 ClientStoragePointSystem sends for "Take"
       Booth     FittingBooth, when there is a rail and you carry no returns (BoothMessage.Collect)
-      Till      StaffStation. The system claims it (StaffStationConstants.MessageType.Claim). When a customer is served,
-                TillController.Open runs and the basket goes out as OnBasket(#Sale.Items, Slips = 0).
+      Till      StaffStation with a customer waiting for you (StaffStationConstants.Serves = HasCustomer and ForUserId)
+                and the station claimable (MayClaim). The prompt's own Active is MayClaim alone, so it is not a job.
+                The system claims it (StaffStationConstants.MessageType.Claim), then TillController.Open runs and the
+                basket goes out as OnBasket(#Sale.Items, Slips = 0).
       Any job whose ForUserId is someone else is skipped (MayWork).
 
     TELEPORTS
@@ -127,7 +129,6 @@ local Car = {
 local Work = {
     on = false,
     workplace = nil,
-    clockOutMin = 0,
 }
 
 local Shift = {
@@ -607,12 +608,14 @@ local SPECS = {
         end,
     },
     {
-        name = "Till", prio = 3, comp = Components.StaffStation,
+        name = "Till", prio = 1, comp = Components.StaffStation,
         check = function(eid)
-            -- ClientStaffStationSystem only sends Claim when MayClaim passes
-            if not StaffStationConst then return "Till" end
+            if not StaffStationConst then return nil end
             local data = world:get(eid, Components.StaffStation)
             if not data then return nil end
+            -- a customer is waiting for this player (HasCustomer and ForUserId), and the station can be claimed
+            local okS, serves = pcall(StaffStationConst.Serves, data, lp.UserId)
+            if not (okS and serves) then return nil end
             local okM, may = pcall(StaffStationConst.MayClaim, data, lp.UserId, workspace:GetServerTimeNow())
             if okM and may then return "Till" end
             return nil
@@ -1015,14 +1018,8 @@ local function tick()
     if Shift.onShift then
         Shift.collectAt = nil
         local elapsed = os.clock() - Shift.seenAt
-        local limit = Work.clockOutMin * 60
         if Shift.clockingOut and os.clock() - Shift.clockOutAt > 30 then
             Shift.clockingOut = false
-        end
-        if not Shift.clockingOut and limit > 0 and elapsed >= limit then
-            Shift.clockingOut = true
-            Shift.clockOutAt = os.clock()
-            send(MT.ClockOut)
         end
         if Shift.clockingOut then
             Status:Set("Clocking out")
@@ -1280,19 +1277,6 @@ JobBox:CreateDropdown({
     Callback = function(pick)
         if type(pick) == "table" then pick = pick[1] end
         Work.workplace = (pick and pick ~= "None") and pick or nil
-    end,
-})
-
-JobBox:CreateSlider({
-    Name = "Clock out after",
-    Desc = "Minutes on shift before clocking out. 0 = never",
-    Range = { 0, 60 },
-    Increment = 1,
-    Suffix = " min",
-    CurrentValue = 0,
-    Flag = "ClockOutMin",
-    Callback = function(v)
-        Work.clockOutMin = v
     end,
 })
 
