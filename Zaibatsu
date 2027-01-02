@@ -93,6 +93,7 @@ local GIVER_CC = Components.Giver and tostring(Components.Giver) or nil
 local TUNES = RS.Shared.Vehicle.Tunes
 local WEIGHT_MIN, WEIGHT_MAX = 0.95, 4
 local COLLECT_DELAY = 1.5
+local IDLE_OUT = 25 -- seconds with no job left before clocking out, so the shift pays and the next one starts
 local MANAGER_RANGE = 12
 local TILL_HOLD = 90
 local TILL_RETRY = 600
@@ -151,6 +152,14 @@ local Auto = {
     tillHoldUntil = 0,    -- stay at the till until this time
     note = "idle",
     done = 0,
+    idleSince = nil,
+}
+
+local Fly = {
+    on = true,     -- hover in the air: no gravity drift, so a teleport cannot leave you falling
+    speed = 40,    -- studs per second
+    hoverY = nil,  -- altitude to hold when there is no vertical input
+    lastSafe = nil,-- last position on the ground, used when a fall is detected
 }
 
 local origProps = setmetatable({}, { __mode = "k" })
@@ -339,6 +348,7 @@ local function teleportDirect(pos)
     if not hrp then
         return false, "no character"
     end
+    Fly.hoverY = pos.Y + 3
     hrp.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0))
     task.wait(0.6)
     hrp = getHRP()
@@ -793,7 +803,7 @@ local function actOn(c)
 
     if info.async then
         Auto.tillHoldUntil = os.clock() + TILL_HOLD
-        cooldownFor(c.eid, TILL_RETRY)
+        cooldownFor(c.eid, 3)
         Auto.note = "Till: holding for a customer"
         log("till claimed")
         return
@@ -825,9 +835,17 @@ task.spawn(function()
                 end
                 local list, stats = gatherCandidates()
                 if #list > 0 then
+                    Auto.idleSince = nil
                     actOn(list[1])
                 else
                     Auto.note = "nothing to do, " .. summarize(stats)
+                    Auto.idleSince = Auto.idleSince or os.clock()
+                    if os.clock() - Auto.idleSince > IDLE_OUT and Shift.onShift and not Shift.clockingOut then
+                        Auto.note = "no job left, clocking out to get paid"
+                        Shift.clockingOut = true
+                        Shift.clockOutAt = os.clock()
+                        send(MT.ClockOut)
+                    end
                 end
             end)
             if not ok then
@@ -999,6 +1017,79 @@ table.insert(connections, RunService.Heartbeat:Connect(function()
             root.AssemblyLinearVelocity = Vector3.new(v.X * k, v.Y, v.Z * k)
         end
     end
+end))
+
+--------------------------------------------------------------------------------
+-- fly and anti-fall. Fly holds the character in the air (no gravity drift) and moves it with W A S D,
+-- Space (up) and LeftControl (down). The safety step catches a fall below the fall-destroy height and
+-- puts the character back on the last ground point it stood on.
+--------------------------------------------------------------------------------
+
+local function charParts()
+    local char = lp.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if hrp and hum and hum.Health > 0 then
+        return hrp, hum
+    end
+    return nil, nil
+end
+
+local function flyStep()
+    if not Fly.on then return end
+    local hrp, hum = charParts()
+    if not hrp or hum.SeatPart then return end
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+
+    local look = cam.CFrame.LookVector
+    local right = cam.CFrame.RightVector
+    local flatLook = Vector3.new(look.X, 0, look.Z)
+    local flatRight = Vector3.new(right.X, 0, right.Z)
+    if flatLook.Magnitude > 0.01 then flatLook = flatLook.Unit end
+    if flatRight.Magnitude > 0.01 then flatRight = flatRight.Unit end
+
+    local move = Vector3.zero
+    if UserInputService:IsKeyDown(Enum.KeyCode.W) then move = move + flatLook end
+    if UserInputService:IsKeyDown(Enum.KeyCode.S) then move = move - flatLook end
+    if UserInputService:IsKeyDown(Enum.KeyCode.D) then move = move + flatRight end
+    if UserInputService:IsKeyDown(Enum.KeyCode.A) then move = move - flatRight end
+    local horizontal = move.Magnitude > 0.01 and move.Unit * Fly.speed or Vector3.zero
+
+    local vy = 0
+    if UserInputService:IsKeyDown(Enum.KeyCode.Space) then
+        vy = Fly.speed
+    elseif UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) then
+        vy = -Fly.speed
+    end
+    if vy ~= 0 then
+        Fly.hoverY = nil
+    elseif Fly.hoverY then
+        vy = math.clamp((Fly.hoverY - hrp.Position.Y) * 4, -12, 12)
+    end
+    hrp.AssemblyLinearVelocity = Vector3.new(horizontal.X, vy, horizontal.Z)
+end
+
+local function safetyStep()
+    local hrp, hum = charParts()
+    if not hrp then return end
+    if hum.FloorMaterial ~= Enum.Material.Air then
+        Fly.lastSafe = hrp.Position
+    end
+    local voidY = (workspace.FallenPartsDestroyHeight or -500) + 20
+    if hrp.Position.Y < voidY and Fly.lastSafe then
+        hrp.CFrame = CFrame.new(Fly.lastSafe + Vector3.new(0, 5, 0))
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        Fly.hoverY = nil
+        log("fell toward the void, back on the last ground point")
+    end
+end
+
+table.insert(connections, RunService.Heartbeat:Connect(function()
+    local ok, err = pcall(flyStep)
+    if not ok then warn("[zaibatsu] fly: " .. tostring(err)) end
+    local ok2, err2 = pcall(safetyStep)
+    if not ok2 then warn("[zaibatsu] safety: " .. tostring(err2)) end
 end))
 
 --------------------------------------------------------------------------------
@@ -1302,6 +1393,29 @@ JobBox:CreateToggle({
     CurrentValue = true,
     Callback = function(v)
         Auto.tasks = v
+    end,
+})
+
+JobBox:CreateToggle({
+    Name = "Fly (hover, no falling)",
+    Desc = "Holds you in the air and lets you move with W A S D, Space, Ctrl",
+    Flag = "FlyOn",
+    CurrentValue = true,
+    Callback = function(v)
+        Fly.on = v
+        Fly.hoverY = nil
+    end,
+})
+
+JobBox:CreateSlider({
+    Name = "Fly speed",
+    Range = { 10, 120 },
+    Increment = 5,
+    Suffix = " sps",
+    CurrentValue = 40,
+    Flag = "FlySpeed",
+    Callback = function(v)
+        Fly.speed = v
     end,
 })
 
