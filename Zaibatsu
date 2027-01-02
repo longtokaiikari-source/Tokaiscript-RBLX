@@ -44,6 +44,10 @@
       Limiter       caps horizontal speed. Default off.
       Weight        density multiplier. Min 0.95.
 
+    MISC
+      Infinite stamina   keeps Data.Energy full in the profile replica the client reads (Energy.Current).
+      Infinite hunger    keeps Data.Stomach full (Energy.StomachCurrent). Client copy only, the server keeps its value.
+
     NOT VERIFIED
       Whether the server accepts a completion that was not preceded by the minigame. Each step prints
       [zaibatsu] to the console, and the Job line shows the job, the rounds left and the done count.
@@ -82,6 +86,8 @@ local GiverConst = safeRequire(RS.PlatformShared.World.Giver.GiverConstants)
 local GiverConfigs = safeRequire(RS.Shared.World.GiverConfigs)
 local StaffStationConst = safeRequire(RS.Shared.World.StaffStation.StaffStationConstants)
 local ECSChange = safeRequire(RS.PlatformClient.ECS.ECSReplicationChangeController)
+local PlayerProfile = safeRequire(RS.PlatformClient.Persistence.PlayerProfileClient)
+local EnergyConst = safeRequire(RS.Shared.Character.Energy.Energy)
 
 local Channel = Net.channel(ShiftConst.ChannelId)
 local MT = ShiftConst.MessageType
@@ -1220,6 +1226,93 @@ end
 
 --------------------------------------------------------------------------------
 -- UI
+--------------------------------------------------------------------------------
+-- misc: infinite stamina and infinite hunger. The client reads the profile replica (Data.Energy and
+-- Data.Stomach, each {Value, At}), and Energy.Current / Energy.StomachCurrent compute the value from the time
+-- since At. Keeping Value at the maximum and At at now keeps the bar full. This changes the client copy of the
+-- replica. The server keeps its own value, so any check the server makes still uses the real one.
+--------------------------------------------------------------------------------
+
+local Misc = { stamina = false, hunger = false, replica = nil, writeWarned = false }
+
+task.spawn(function()
+    if not PlayerProfile then return end
+    local ok, rep = awaitWithin(PlayerProfile:GetPlayerProfileReplicaAsync(), 30)
+    if ok and rep ~= nil then
+        Misc.replica = rep
+        log("profile replica ready")
+    else
+        warn("[zaibatsu] profile replica not available: " .. tostring(rep))
+    end
+end)
+
+task.spawn(function()
+    while running do
+        task.wait(0.5)
+        local rep = Misc.replica
+        if rep and EnergyConst and (Misc.stamina or Misc.hunger) then
+            local okW, err = pcall(function()
+                local now = workspace:GetServerTimeNow()
+                local data = rep.Data
+                if Misc.stamina and data.Energy then
+                    data.Energy.Value = EnergyConst.Cells
+                    data.Energy.At = now
+                end
+                if Misc.hunger and data.Stomach then
+                    data.Stomach.Value = EnergyConst.Stomach.Cells
+                    data.Stomach.At = now
+                end
+            end)
+            if not okW and not Misc.writeWarned then
+                Misc.writeWarned = true
+                warn("[zaibatsu] could not write the replica: " .. tostring(err))
+            end
+        end
+    end
+end)
+
+local MiscTab = Window:CreateTab({ Name = "Misc", Icon = "sparkles" })
+local MiscBox = MiscTab:CreateGroupbox({ Name = "Survival", Side = "Left" })
+
+MiscBox:CreateToggle({
+    Name = "Infinite stamina",
+    Desc = "Keeps the energy bar full (client copy of the profile)",
+    Flag = "InfStamina",
+    CurrentValue = false,
+    Callback = function(v)
+        Misc.stamina = v
+    end,
+})
+
+MiscBox:CreateToggle({
+    Name = "Infinite hunger",
+    Desc = "Keeps the stomach full, so you never get hungry (client copy)",
+    Flag = "InfHunger",
+    CurrentValue = false,
+    Callback = function(v)
+        Misc.hunger = v
+    end,
+})
+
+MiscBox:CreateStatus({
+    Name = "Energy | stomach",
+    Style = "Row",
+    UpdateRate = 1,
+    Update = function()
+        local rep = Misc.replica
+        if not (rep and EnergyConst and rep.Data) then
+            return "loading"
+        end
+        local now = workspace:GetServerTimeNow()
+        local paused = lp:GetAttribute(EnergyConst.PausedAttribute) == true
+        local okE, e = pcall(EnergyConst.Current, rep.Data.Energy, now, paused)
+        local okS, st = pcall(EnergyConst.StomachCurrent, rep.Data.Stomach, now)
+        return ("%.1f / %d | %.1f / %d"):format(
+            okE and e or 0, EnergyConst.Cells, okS and st or 0, EnergyConst.Stomach.Cells
+        )
+    end,
+})
+
 --------------------------------------------------------------------------------
 
 local Window = Library:CreateWindow({
