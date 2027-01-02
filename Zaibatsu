@@ -7,9 +7,10 @@
          Priority: direct work, then pickups, then the till.
       2. Teleport to the interaction's InteractionPoint, re-check it, insert Activated { ControllingComponent }.
          ControllingComponent is the same id the prompt was created with (WorkTaskClient.Id = tostring(Component)).
-      3. The system consumes Activated (WorkTaskClient.Pressed), opens the controller, and the hook returns true,
-         so the system sends Begin. A job then runs in the background: it waits the time to beat and reports
-         the result through the controller's own OnDone / OnHang / OnBasket. While it runs, you stay put.
+      3. The system consumes Activated (WorkTaskClient.Pressed) and calls the real controller Open, so the
+         minigame is open (IsOpen true) and the system sends Begin. The job then reports through the controller's
+         own OnDone / OnHang / OnBasket after 8s, closes the controller, and calls OnLeave, the order the game uses.
+         While it runs you stay put. IsOpen matters: Settle returns Closed without it, and the system Leaves the claim.
       4. A job that is not opened within 4s goes on cooldown, so the script does not loop on it.
 
     CHECKS
@@ -384,14 +385,17 @@ local function travelToDoor(wp)
 end
 
 --------------------------------------------------------------------------------
--- background jobs: the completion is reported through the controller's own callbacks
---------------------------------------------------------------------------------
+-- background jobs. The real controller Open runs, so its minigame is open (IsOpen true) while the job runs.
+-- That matters: ClientIroningBoardSystem and ClientMannequinSystem call Settle every frame, and Settle
+-- returns Closed when IsOpen is false, which makes the system Leave the claim. The job reports OnDone,
+-- closes the controller, then calls OnLeave, the order the game uses when a minigame ends.
+local COMPLETE_DELAY = 8
 
-local function startJob(label, delay, fn)
+local function startJob(label, fn)
     Auto.jobActive = true
-    Auto.jobUntil = os.clock() + delay + 120
+    Auto.jobUntil = os.clock() + COMPLETE_DELAY + 120
     task.spawn(function()
-        task.wait(delay)
+        task.wait(COMPLETE_DELAY)
         local ok, err = pcall(fn)
         if ok then
             Auto.done = Auto.done + 1
@@ -401,6 +405,17 @@ local function startJob(label, delay, fn)
         end
         Auto.jobActive = false
     end)
+end
+
+local function endJob(ctrl, params)
+    task.wait(1)
+    if type(ctrl) == "table" and type(ctrl.Close) == "function" then
+        pcall(ctrl.Close)
+    end
+    task.wait(1)
+    if type(params.OnLeave) == "function" then
+        pcall(params.OnLeave)
+    end
 end
 
 -- HangController applies the same test before OnHang: the gap size must be one of the carried sizes
@@ -441,61 +456,78 @@ local function runHang(p)
     return placed
 end
 
--- each controller: the job it runs when Open is called. start(params, delay) must not block
 local Controllers = {
     {
         mod = safeRequire(RS.Client.World.ClothingStack.FoldingController),
         kind = "Tidy",
-        start = function(p, delay)
+        finish = function(p, ctrl)
             local folds = p.Garment and #p.Garment.Folds or 1
             local crisp = (p.Count or ClothingConst.Shirts) * folds
-            startJob("folding", delay, function() p.OnDone(crisp, false) end)
+            startJob("folding", function()
+                p.OnDone(crisp, false)
+                endJob(ctrl, p)
+            end)
         end,
     },
     {
         mod = safeRequire(RS.Client.World.ClothingStack.RestockController),
         kind = "Restock",
-        start = function(p, delay)
-            startJob("restock", delay, function() p.OnDone(ClothingConst.RestockShirts, false) end)
+        finish = function(p, ctrl)
+            startJob("restock", function()
+                p.OnDone(ClothingConst.RestockShirts, false)
+                endJob(ctrl, p)
+            end)
         end,
     },
     {
         mod = safeRequire(RS.Client.World.Spill.MoppingController),
         kind = "Mop",
-        start = function(p, delay)
+        finish = function(p, ctrl)
             local nice = p.Remaining or 10
-            startJob("mop", delay, function() p.OnDone(nice, false) end)
+            startJob("mop", function()
+                p.OnDone(nice, false)
+                endJob(ctrl, p)
+            end)
         end,
     },
     {
         mod = safeRequire(RS.Client.World.Ironing.IroningController),
         kind = "Iron",
-        start = function(p, delay)
-            startJob("iron", delay, function() p.OnDone(0) end)
+        finish = function(p, ctrl)
+            startJob("iron", function()
+                p.OnDone(0)
+                endJob(ctrl, p)
+            end)
         end,
     },
     {
         mod = safeRequire(RS.Client.World.Mannequin.DressController),
         kind = "Dress",
-        start = function(p, delay)
-            startJob("dress", delay, function() p.OnDone(0) end)
+        finish = function(p, ctrl)
+            startJob("dress", function()
+                p.OnDone(0)
+                endJob(ctrl, p)
+            end)
         end,
     },
     {
         mod = safeRequire(RS.Client.World.BoothReturns.HangController),
         kind = "Hang",
-        start = function(p, delay)
-            startJob("hang", delay, function() runHang(p) end)
+        finish = function(p, ctrl)
+            startJob("hang", function()
+                runHang(p)
+                endJob(ctrl, p)
+            end)
         end,
     },
     {
         mod = safeRequire(RS.Client.World.StaffStation.TillController),
         kind = "Till",
-        start = function(p, delay)
+        finish = function(p, ctrl)
             local count = (p.Sale and p.Sale.Items and #p.Sale.Items) or 0
-            Auto.tillHoldUntil = math.max(Auto.tillHoldUntil, os.clock() + delay + 5)
+            Auto.tillHoldUntil = math.max(Auto.tillHoldUntil, os.clock() + COMPLETE_DELAY + 10)
             task.spawn(function()
-                task.wait(delay)
+                task.wait(COMPLETE_DELAY)
                 local ok, err = pcall(p.OnBasket, count, 0)
                 if ok then
                     Auto.done = Auto.done + 1
@@ -503,6 +535,8 @@ local Controllers = {
                 else
                     warn("[zaibatsu] till basket failed: " .. tostring(err))
                 end
+                endJob(ctrl, p)
+                Auto.tillHoldUntil = 0
             end)
         end,
     },
@@ -516,19 +550,21 @@ local function installHook(entry)
     local orig = ctrl.Open
     hookedOpen[ctrl] = orig
     ctrl.Open = function(params, ...)
-        if not Auto.tasks or type(params) ~= "table" then
-            return orig(params, ...)
+        local okO, opened = pcall(orig, params, ...)
+        if not okO then
+            warn("[zaibatsu] " .. entry.kind .. " Open failed: " .. tostring(opened))
+            return false
         end
-        local info = KIND[entry.kind]
-        local delay = info.time + math.random() * 2
-        local ok, err = pcall(entry.start, params, delay)
-        if not ok then
-            warn("[zaibatsu] start " .. entry.kind .. " failed: " .. tostring(err))
-            return orig(params, ...)
+        if opened and Auto.tasks and type(params) == "table" then
+            Auto.openedAt = os.clock()
+            local okF, err = pcall(entry.finish, params, ctrl)
+            if okF then
+                log(KIND[entry.kind].label, "open, reporting after", COMPLETE_DELAY, "s")
+            else
+                warn("[zaibatsu] " .. entry.kind .. " finish failed: " .. tostring(err))
+            end
         end
-        Auto.openedAt = os.clock()
-        log(info.label, "opened, about", math.floor(delay), "s")
-        return true
+        return opened
     end
 end
 
